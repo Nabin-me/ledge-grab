@@ -22,6 +22,19 @@ const IFACE = `<node>
       <arg type="s" direction="in" name="path"/>
       <arg type="b" direction="out" name="ok"/>
     </method>
+    <method name="ScreenshotArea">
+      <arg type="s" direction="in" name="path"/>
+      <arg type="i" direction="in" name="x"/>
+      <arg type="i" direction="in" name="y"/>
+      <arg type="i" direction="in" name="width"/>
+      <arg type="i" direction="in" name="height"/>
+      <arg type="b" direction="out" name="ok"/>
+    </method>
+    <method name="Layout">
+      <arg type="as" direction="in" name="connectors"/>
+      <arg type="a(iiiid)" direction="out" name="monitors"/>
+      <arg type="i" direction="out" name="current"/>
+    </method>
     <method name="SetClipboardImage">
       <arg type="s" direction="in" name="path"/>
       <arg type="b" direction="out" name="ok"/>
@@ -50,7 +63,7 @@ export default class LedgeGrabExtension extends Extension {
     }
 
     get Version() {
-        return 1;
+        return 2;
     }
 
     // Is the caller the Ledge Grab app? Same-user, unsandboxed processes only;
@@ -90,6 +103,50 @@ export default class LedgeGrabExtension extends Extension {
             stream.close(null);
             this._reply(invocation, ok);
         });
+    }
+
+    // One rectangle of the stage (one monitor, normally), at the highest pixel
+    // density among the monitors it covers.
+    ScreenshotAreaAsync([path, x, y, width, height], invocation) {
+        if (!this._fromApp(invocation) || !path.endsWith('.png') || width <= 0 || height <= 0)
+            return this._reply(invocation, false);
+        let stream;
+        try {
+            stream = Gio.File.new_for_path(path).replace(null, false, Gio.FileCreateFlags.PRIVATE, null);
+        } catch (e) {
+            return this._reply(invocation, false);
+        }
+        new Shell.Screenshot().screenshot_area(x, y, width, height, stream, (shooter, res) => {
+            let ok = false;
+            try {
+                shooter.screenshot_area_finish(res);
+                ok = true;
+            } catch (e) {
+                console.warn(`Ledge Grab: screenshot area: ${e.message}`);
+            }
+            stream.close(null);
+            this._reply(invocation, ok);
+        });
+    }
+
+    // Stage rectangle and scale of each named monitor (all zero when unknown),
+    // and which of them the pointer is on (-1 when none).
+    LayoutAsync([connectors], invocation) {
+        if (!this._fromApp(invocation))
+            return invocation.return_value(new GLib.Variant('(a(iiiid)i)', [[], -1]));
+        const mm = global.backend.get_monitor_manager();
+        const current = global.display.get_current_monitor();
+        let at = -1;
+        const out = connectors.map((c, i) => {
+            const idx = mm.get_monitor_for_connector(c);
+            if (idx < 0)
+                return [0, 0, 0, 0, 1.0];
+            if (idx === current)
+                at = i;
+            const r = global.display.get_monitor_geometry(idx);
+            return [r.x, r.y, r.width, r.height, global.display.get_monitor_scale(idx)];
+        });
+        invocation.return_value(new GLib.Variant('(a(iiiid)i)', [out, at]));
     }
 
     SetClipboardImageAsync([path], invocation) {

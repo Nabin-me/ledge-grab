@@ -69,6 +69,8 @@ def main(a):
     elif cmd == "key":
         ev(f"K.notify_keyval(Clutter.CURRENT_TIME, Clutter.KEY_{a[1]}, Clutter.KeyState.PRESSED);"
            f"K.notify_keyval(Clutter.CURRENT_TIME, Clutter.KEY_{a[1]}, Clutter.KeyState.RELEASED); 1")
+    elif cmd == "eval":
+        print(ev(a[1]))
     elif cmd == "panel":
         print(ev("global._lgMain.panel.height"))
     else:

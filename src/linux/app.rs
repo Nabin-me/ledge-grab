@@ -170,6 +170,21 @@ fn build(app: &gtk::Application) -> Result<S, String> {
         None => glib::ControlFlow::Break,
     });
 
+    // The extension parks the ledge on the primary monitor, whichever monitor it
+    // opened on. Without fractional scaling GNOME keeps sizing a window by the
+    // scale of the monitor it came from until the window next changes size, so
+    // the ledge would stay twice (or half) as big. Change its size for one frame
+    // whenever it lands on a monitor.
+    let sd = Rc::downgrade(&s);
+    window.connect_realize(move |w| {
+        let Some(surface) = w.surface() else { return };
+        let sd = sd.clone();
+        surface.connect_enter_monitor(move |_, _| {
+            if let Some(s) = sd.upgrade() {
+                nudge(&s);
+            }
+        });
+    });
     resize(&s);
     window.present();
     note(&format!("ready: {} session", if capture::wayland() { "wayland" } else { "x11" }));
@@ -230,6 +245,21 @@ fn resize(s: &S) {
     st.area.set_content_height(ch);
     st.window.set_default_size(cw, ch);
     st.area.queue_draw();
+}
+
+fn nudge(s: &S) {
+    {
+        let st = s.borrow();
+        let h = st.area.content_height();
+        st.area.set_content_height(h + 1);
+        st.window.set_default_size(st.area.content_width(), h + 1);
+    }
+    let sd = Rc::downgrade(s);
+    glib::timeout_add_local_once(Duration::from_millis(60), move || {
+        if let Some(s) = sd.upgrade() {
+            resize(&s);
+        }
+    });
 }
 
 fn draw(s: &S, area: &gtk::DrawingArea, cr: &gtk::cairo::Context) {
@@ -481,10 +511,10 @@ fn start_capture(s: &S, region: bool) {
         capture::screen(move |r| {
             let Some(s) = sd.upgrade() else { return };
             match r {
-                Ok(f) if region => {
+                Ok(shot) if region => {
                     let sd = Rc::downgrade(&s);
                     let app = s.borrow().window.application();
-                    picker::pick(app.as_ref(), f, move |cut| {
+                    picker::pick(app.as_ref(), shot, move |cut| {
                         if let Some(s) = sd.upgrade() {
                             s.borrow().window.set_visible(true);
                             match cut {
@@ -494,9 +524,12 @@ fn start_capture(s: &S, region: bool) {
                         }
                     });
                 }
-                Ok(f) => {
+                Ok(shot) => {
+                    // The monitor under the pointer, never the whole desktop.
+                    let m = &shot.mons[shot.current];
+                    note(&format!("screen: monitor {} '{}' of {}", shot.current, m.connector, shot.mons.len()));
                     s.borrow().window.set_visible(true);
-                    keep(&s, f);
+                    keep(&s, shot.current());
                 }
                 Err(e) => {
                     s.borrow().window.set_visible(true);
