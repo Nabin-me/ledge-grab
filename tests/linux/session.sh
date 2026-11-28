@@ -16,7 +16,14 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export XDG_SESSION_TYPE="$mode" XDG_CURRENT_DESKTOP=GNOME GDK_BACKEND="$mode" LG_MODE="$mode"
 export NO_AT_BRIDGE=1 GSK_RENDERER=cairo LIBGL_ALWAYS_SOFTWARE=1
 # Test helper extension: closes the startup overview so test windows are visible.
-gsettings set org.gnome.shell enabled-extensions "['lg-test-helper@ledgegrab', 'ledge-grab@ledgegrab']"
+#   LG_KEEP_EXTENSIONS=1 keeps the user's own enabled extensions (an install
+#   test checks what ledge-grab-setup turned on) and only adds the helper.
+if [ -n "${LG_KEEP_EXTENSIONS:-}" ]; then
+  cur=$(gsettings get org.gnome.shell enabled-extensions)
+  gsettings set org.gnome.shell enabled-extensions "$(python3 "$(dirname "$0")/listedit.py" "$cur" prepend lg-test-helper@ledgegrab)"
+else
+  gsettings set org.gnome.shell enabled-extensions "['lg-test-helper@ledgegrab', 'ledge-grab@ledgegrab']"
+fi
 gsettings set org.gnome.shell disable-user-extensions false
 gsettings set org.gnome.desktop.interface enable-animations false
 if [ -n "${LG_FRACTIONAL:-}" ]; then

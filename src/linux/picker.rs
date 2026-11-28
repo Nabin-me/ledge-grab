@@ -22,7 +22,8 @@ pub fn pick(app: Option<&gtk::Application>, shot: Shot, done: impl FnOnce(Option
     let finish = {
         let (windows, done) = (windows.clone(), done.clone());
         Rc::new(move |cut: Option<Frame>| {
-            for (w, _) in windows.borrow_mut().drain(..) {
+            let open: Vec<_> = windows.borrow_mut().drain(..).collect();
+            for (w, _) in open {
                 w.close();
             }
             if let Some(d) = done.borrow_mut().take() {
@@ -164,6 +165,13 @@ pub fn pick(app: Option<&gtk::Application>, shot: Shot, done: impl FnOnce(Option
             glib::Propagation::Proceed
         });
         win.add_controller(keys);
+        // Closed some other way (Alt+F4): cancel, so the app isn't left waiting.
+        let fin = finish.clone();
+        win.connect_close_request(move |_| {
+            let fin = fin.clone();
+            glib::idle_add_local_once(move || fin(None));
+            glib::Propagation::Proceed
+        });
         win.set_cursor_from_name(Some("crosshair"));
         match &gmon {
             Some(g) => win.fullscreen_on_monitor(g),

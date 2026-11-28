@@ -40,6 +40,8 @@ struct State {
     owned_at: Option<Instant>,
     leave: Option<glib::SourceId>,
     revert: Option<glib::SourceId>,
+    /// A capture (or the region picker) is under way.
+    capturing: bool,
 }
 
 type S = Rc<RefCell<State>>;
@@ -102,6 +104,7 @@ fn build(app: &gtk::Application) -> Result<S, String> {
         owned_at: None,
         leave: None,
         revert: None,
+        capturing: false,
     }));
 
     let sd = Rc::downgrade(&s);
@@ -502,6 +505,11 @@ fn end_queue(s: &S, why: &str) {
 // ── Capture ────────────────────────────────────────────────────────────────
 
 fn start_capture(s: &S, region: bool) {
+    // A second shortcut press while the picker is up would stack another picker.
+    if std::mem::replace(&mut s.borrow_mut().capturing, true) {
+        note("capture already under way");
+        return;
+    }
     // Keep the ledge out of its own screenshot.
     s.borrow().window.set_visible(false);
     let sd = Rc::downgrade(s);
@@ -510,12 +518,16 @@ fn start_capture(s: &S, region: bool) {
         let sd = Rc::downgrade(&s);
         capture::screen(move |r| {
             let Some(s) = sd.upgrade() else { return };
+            if !(region && r.is_ok()) {
+                s.borrow_mut().capturing = false;
+            }
             match r {
                 Ok(shot) if region => {
                     let sd = Rc::downgrade(&s);
                     let app = s.borrow().window.application();
                     picker::pick(app.as_ref(), shot, move |cut| {
                         if let Some(s) = sd.upgrade() {
+                            s.borrow_mut().capturing = false;
                             s.borrow().window.set_visible(true);
                             match cut {
                                 Some(f) => keep(&s, f),
