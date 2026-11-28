@@ -143,6 +143,10 @@ jobs:
         with:
           files: artifacts/*
           generate_release_notes: true
+          # A tag like v0.1.4-pre.1 is a test build: a pre-release that never
+          # becomes "latest", so installed copies don't update to it.
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ contains(github.ref_name, '-') && 'false' || 'true' }}
           body: |
             ### Downloads (Windows x64)
             - **`LedgeGrab-Setup-*-x64.exe`** — Standard Windows installer (per-user by default, clean uninstaller via Windows Settings → Apps)
