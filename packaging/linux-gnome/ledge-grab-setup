@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Set up Ledge Grab for the current GNOME user.
+#
+#   ledge-grab-setup            set up (from an unpacked tarball, also install into ~/.local)
+#   ledge-grab-setup --remove   undo everything this script did for this user
+#
+# Enables the Ledge Grab GNOME Shell extension, adds two GNOME keyboard
+# shortcuts (Region: Ctrl+Shift+S, Screen: Ctrl+Print) and starts Ledge Grab at
+# sign-in. Your screenshots in Pictures/Ledge Grab are never touched.
+set -euo pipefail
+UUID=ledge-grab@ledgegrab
+APP=org.ledgegrab.LedgeGrab
+KEYS=org.gnome.settings-daemon.plugins.media-keys
+KPATH=/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings
+here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+share="${XDG_DATA_HOME:-$HOME/.local/share}"
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+
+# Edit a GSettings string list: list_edit SCHEMA KEY add|remove VALUE
+list_edit() {
+  local cur new
+  cur="$(gsettings get "$1" "$2")"
+  new="$(python3 -c '
+import ast, sys
+cur, op, val = sys.argv[1:4]
+if cur.startswith("@as"):
+    cur = cur.split(" ", 1)[1]
+items = list(ast.literal_eval(cur))
+if op == "add" and val not in items:
+    items.append(val)
+if op == "remove":
+    items = [i for i in items if i != val]
+print("[" + ", ".join(repr(i) for i in items) + "]")
+' "$cur" "$3" "$4")"
+  gsettings set "$1" "$2" "$new"
+}
+
+shortcut() { # shortcut ID NAME COMMAND BINDING
+  local p="$KPATH/$1/"
+  gsettings set "$KEYS.custom-keybinding:$p" name "$2"
+  gsettings set "$KEYS.custom-keybinding:$p" command "$3"
+  gsettings set "$KEYS.custom-keybinding:$p" binding "$4"
+  list_edit "$KEYS" custom-keybindings add "$p"
+}
+
+autostart() { # autostart BIN
+  mkdir -p "$config/autostart"
+  printf '[Desktop Entry]\nType=Application\nName=Ledge Grab\nExec=%s\nIcon=%s\nX-GNOME-Autostart-enabled=true\n' \
+    "$1" "$APP" > "$config/autostart/$APP.desktop"
+}
+
+remove() {
+  pkill -x ledge-grab 2>/dev/null || true
+  for id in ledge-grab-region ledge-grab-screen; do
+    list_edit "$KEYS" custom-keybindings remove "$KPATH/$id/" || true
+    gsettings reset-recursively "$KEYS.custom-keybinding:$KPATH/$id/" 2>/dev/null || true
+  done
+  list_edit org.gnome.shell enabled-extensions remove "$UUID" || true
+  rm -f "$config/autostart/$APP.desktop"
+  # Only what a tarball install put in ~/.local; a .deb is removed with apt.
+  rm -f "$HOME/.local/bin/ledge-grab" "$HOME/.local/bin/ledge-grab-setup"
+  rm -rf "$share/gnome-shell/extensions/$UUID"
+  rm -f "$share/applications/$APP.desktop" "$share/icons/hicolor/512x512/apps/$APP.png"
+  echo "Ledge Grab removed for $USER. Your screenshots are still in Pictures/Ledge Grab."
+}
+
+setup() {
+  local bin
+  if [ -x "$here/ledge-grab" ] && [ -d "$here/$UUID" ]; then
+    # Unpacked tarball: install into ~/.local.
+    install -Dm755 "$here/ledge-grab" "$HOME/.local/bin/ledge-grab"
+    install -Dm755 "$here/ledge-grab-setup" "$HOME/.local/bin/ledge-grab-setup"
+    rm -rf "$share/gnome-shell/extensions/$UUID"
+    mkdir -p "$share/gnome-shell/extensions"
+    cp -r "$here/$UUID" "$share/gnome-shell/extensions/"
+    install -Dm644 "$here/$APP.desktop" "$share/applications/$APP.desktop"
+    sed -i "s|^Exec=.*|Exec=$HOME/.local/bin/ledge-grab|" "$share/applications/$APP.desktop"
+    install -Dm644 "$here/$APP.png" "$share/icons/hicolor/512x512/apps/$APP.png"
+    bin="$HOME/.local/bin/ledge-grab"
+  else
+    bin="$(command -v ledge-grab || true)"
+    [ -n "$bin" ] || { echo "ledge-grab isn't installed"; exit 1; }
+  fi
+  gsettings set org.gnome.shell disable-user-extensions false
+  list_edit org.gnome.shell enabled-extensions add "$UUID"
+  shortcut ledge-grab-region "Ledge Grab: Region" "$bin --region" "<Control><Shift>s"
+  shortcut ledge-grab-screen "Ledge Grab: Screen" "$bin --screen" "<Control>Print"
+  autostart "$bin"
+  echo "Ledge Grab is set up for $USER:"
+  echo "  Region: Ctrl+Shift+S    Screen: Ctrl+Print    (Settings > Keyboard > Custom Shortcuts to change)"
+  echo "  Starts at sign-in. Log out and back in once so GNOME Shell loads the Ledge Grab extension."
+  if [ -z "${LEDGE_GRAB_SETUP_NO_LAUNCH:-}" ] && [ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then
+    setsid "$bin" >/dev/null 2>&1 < /dev/null &
+  fi
+}
+
+case "${1:-}" in
+  --remove) remove ;;
+  "") setup ;;
+  *) sed -n '2,9p' "$0"; exit 2 ;;
+esac

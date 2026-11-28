@@ -95,15 +95,47 @@ jobs:
           name: windows-x64
           path: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' && 'signed-dist/*' || 'dist/*' }}
 
+  linux-x64:
+    name: Build Linux GNOME (x64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install GTK 4
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libgtk-4-dev
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build tarball and .deb
+        run: packaging/linux-gnome/build.sh dist-linux
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: dist-linux/*
+
   publish-release:
     name: Publish GitHub Release
-    needs: [windows-x64]
+    needs: [windows-x64, linux-x64]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: windows-x64
+          path: artifacts
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x64
           path: artifacts
 
       - name: Create GitHub Release
@@ -119,5 +151,12 @@ jobs:
             - **`SHA256SUMS.txt`** — SHA-256 verification checksums
             - **`ledge-grab-update.txt`** — signed manifest that installed copies use to update themselves
 
+            ### Downloads (Linux x64, GNOME preview)
+            - **`LedgeGrab-*-linux-x64.tar.gz`** — unpack and run `./ledge-grab-setup` (installs for your user)
+            - **`ledge-grab_*_amd64.deb`** — `sudo apt install ./ledge-grab_*_amd64.deb`, then run `ledge-grab-setup`
+            - **`SHA256SUMS-linux.txt`** — SHA-256 checksums for the Linux files
+
+            GNOME 45+ on Wayland or X11 (Ubuntu 24.04, Fedora 39, Debian 13 or newer). Log out and back in once after setup so GNOME loads the Ledge Grab extension. The Linux build is a preview: ledge, shelf, region and screen capture, copy, delete and Sequential Copy; it doesn't update itself yet.
+
             ### Verification
-            Verify downloads against `SHA256SUMS.txt`. All binaries are built directly from source via GitHub Actions. If Windows SmartScreen warns on first launch, click **More info → Run anyway** (or build from source with `cargo build --release`).
+            Verify downloads against `SHA256SUMS.txt` / `SHA256SUMS-linux.txt`. All binaries are built directly from source via GitHub Actions. If Windows SmartScreen warns on first launch, click **More info → Run anyway** (or build from source with `cargo build --release`).

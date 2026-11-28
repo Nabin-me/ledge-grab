@@ -1,0 +1,12 @@
+Package: ledge-grab
+Version: @VERSION@
+Section: graphics
+Priority: optional
+Architecture: amd64
+Maintainer: Ledge Grab contributors
+Homepage: https://github.com/Nabin-me/ledge-grab
+Depends: libgtk-4-1 (>= 4.12), gnome-shell (>= 45)
+Description: Screenshots that live on the ledge (GNOME preview)
+ A ledge under the GNOME top bar that keeps your recent screenshots: region and
+ screen capture, copy, delete and Sequential Copy (each paste gives the next
+ image). After installing, each user runs ledge-grab-setup once.

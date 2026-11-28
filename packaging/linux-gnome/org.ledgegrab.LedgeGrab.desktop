@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Ledge Grab
+Comment=Screenshots that live on the ledge
+Exec=ledge-grab
+Icon=org.ledgegrab.LedgeGrab
+Categories=Graphics;Utility;
+StartupNotify=false

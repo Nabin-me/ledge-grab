@@ -48,7 +48,16 @@ Grab the latest Windows x64 build from [**GitHub Releases**](https://github.com/
 | **`LedgeGrab-x.y.z-win-x64-portable.zip`** | Portable zero-install archive — unzip and run anywhere |
 | **`LedgeGrab-x.y.z-win-x64.exe`** | Single standalone `~3 MB` executable |
 
-Verify downloads anytime against `SHA256SUMS.txt` attached to every release.
+**Linux (GNOME preview):** for GNOME 45+ on Wayland or X11 (Ubuntu 24.04, Fedora 39, Debian 13 or newer), x86_64.
+
+| Package | How |
+|---|---|
+| **`LedgeGrab-x.y.z-linux-x64.tar.gz`** | Unpack and run `./ledge-grab-setup`; installs for your user into `~/.local` |
+| **`ledge-grab_x.y.z_amd64.deb`** | `sudo apt install ./ledge-grab_x.y.z_amd64.deb`, then run `ledge-grab-setup` |
+
+Setup enables the Ledge Grab GNOME Shell extension (log out and back in once), adds the shortcuts `Ctrl`+`Shift`+`S` (region) and `Ctrl`+`Print` (screen), and starts Ledge Grab at sign-in. `ledge-grab-setup --remove` undoes it. The Linux build has the ledge, shelf, region and screen capture, copy, delete and Sequential Copy; recording, Scroll to PDF, OCR naming and automatic updates are Windows-only for now. See [docs/linux-port.md](docs/linux-port.md).
+
+Verify downloads anytime against `SHA256SUMS.txt` (and `SHA256SUMS-linux.txt`) attached to every release.
 
 **Updates:** Ledge Grab keeps itself up to date. It checks GitHub Releases shortly after it starts and then every 10 minutes. When a new version is out, it downloads it, verifies it, and installs it the next time nothing is in progress (no recording, Sequential Copy or Scroll to PDF running, shelf closed). The ledge restarts in about a second and says which version you're on. Installed copies run the new installer silently; portable copies replace their own exe. Copies installed for all users (admin installs) don't update themselves. See [docs/auto-update.md](docs/auto-update.md).
 
