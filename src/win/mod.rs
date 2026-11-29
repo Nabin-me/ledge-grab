@@ -724,7 +724,7 @@ impl App {
                 let (pdf, pages) = pdf::scroll_pages(&captured.frame)
                     .ok_or(("Could not encode the PDF", "Try a smaller selection and check the launch log."))?;
                 let thumb = captured.frame.thumb(store::THUMB.0, store::THUMB.1);
-                let output = if end == scroll_pdf::End::NoMoreMovement { path } else {
+                let output = if end.is_complete() { path } else {
                     let stem = path.file_stem().and_then(|n| n.to_str())
                         .ok_or(("Cannot name the partial PDF", "Choose a different save folder."))?;
                     path.with_file_name(format!("{stem} - partial.pdf"))
@@ -824,11 +824,14 @@ impl App {
             }
             Outcome::Shot(r) => match o.mode {
                 Mode::ScrollPdf => {
-                    let app = o.app(r);
-                    let target = o.previous_window();
-                    o.refocus();
+                    let target = o.window_at(r).unwrap_or_else(|| HWND(o.previous_window() as *mut _));
+                    let app = {
+                        let name = capture::app_name(target);
+                        if name.is_empty() { o.app(r) } else { name }
+                    };
+                    o.focus_window(target);
                     o.close();
-                    self.start_scroll_pdf(n, r, target, app);
+                    self.start_scroll_pdf(n, r, target.0 as isize, app);
                 }
                 Mode::Scroll => {
                     let app = o.app(r);
@@ -1342,7 +1345,8 @@ pub extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, l: LPARAM) -> LRES
                     match result {
                         Ok((path, thumb, app, end)) => {
                             if let Ok(id) = a.store.add(&path, Kind::Pdf, &thumb, &app, 0) {
-                                n.pdf_saved(&a.g, &a.store, id, end != scroll_pdf::End::NoMoreMovement);
+                                let partial = if end.is_complete() { None } else { Some(end.partial_details()) };
+                                n.pdf_saved(&a.g, &a.store, id, partial);
                             } else {
                                 // The file is already safely written; don't delete it on an index error.
                                 n.pdf_error(&a.g, &a.store, "PDF saved, shelf index failed", "Look in the preview save folder for your PDF.");

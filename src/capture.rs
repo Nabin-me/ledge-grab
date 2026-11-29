@@ -128,10 +128,36 @@ pub struct Win {
     hwnd: isize,
 }
 
+/// Frontmost top-level window under the interior of `r`.
+pub fn window_at(wins: &[Win], r: RECT) -> Option<HWND> {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let center_pt = POINT { x: r.left + w / 2, y: r.top + h / 2 };
+    let center = wins.iter().find(|win| inside(&win.rect, center_pt)).map(|win| win.hwnd);
+    let mut counts: Vec<(isize, usize)> = Vec::new();
+    for i in 1..=3 {
+        for j in 1..=3 {
+            let p = POINT { x: r.left + w * i / 4, y: r.top + h * j / 4 };
+            if let Some(win) = wins.iter().find(|win| inside(&win.rect, p)) {
+                if let Some(entry) = counts.iter_mut().find(|e| e.0 == win.hwnd) {
+                    entry.1 += 1;
+                } else {
+                    counts.push((win.hwnd, 1));
+                }
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .max_by_key(|&(hwnd, n)| (n, usize::from(Some(hwnd) == center)))
+        .map(|(hwnd, _)| HWND(hwnd as *mut _))
+}
+
 /// The app most of a rectangle belongs to: whatever is frontmost at its middle.
 pub fn app_at(wins: &[Win], r: RECT) -> String {
-    let p = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
-    wins.iter().find(|w| inside(&w.rect, p)).map(|w| app_name(HWND(w.hwnd as *mut _))).unwrap_or_default()
+    window_at(wins, r).map(app_name).unwrap_or_default()
 }
 
 pub fn exe_path(h: HWND) -> Option<std::path::PathBuf> {

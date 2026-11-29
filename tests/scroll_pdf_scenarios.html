@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Ledge Grab Scroll to PDF Scenarios</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: #eef1f4;
+    color: #1a222b;
+    font: 16px/1.45 "Segoe UI", system-ui, sans-serif;
+  }
+  main {
+    max-width: 780px;
+    margin: 56px auto 0;
+    padding: 0 20px 40px;
+  }
+  h1 { margin: 0 0 6px; font-size: 22px; }
+  p.desc { margin: 0 0 12px; color: #425060; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  button {
+    cursor: pointer;
+    padding: 7px 12px;
+    border: 1px solid #9aa6b2;
+    border-radius: 6px;
+    background: #fff;
+    color: inherit;
+    font: inherit;
+  }
+  #outer-scroll {
+    height: 540px;
+    overflow-y: auto;
+    border: 2px solid #8c9aa8;
+    background: #dde4ec;
+    padding: 16px;
+  }
+  .outer-card {
+    margin: 10px 0;
+    padding: 12px 16px;
+    background: #c9d4e0;
+    border: 1px solid #8d9fb3;
+    border-radius: 6px;
+    font-weight: 600;
+  }
+  #pane {
+    position: relative;
+    height: 430px;
+    overflow-y: scroll;
+    border: 1px solid #7aa698;
+    background: #fcfcfc;
+    scroll-behavior: auto;
+    overscroll-behavior: contain;
+  }
+  #pane.nested-pane {
+    height: 330px;
+    overscroll-behavior: auto;
+  }
+  .sticky-hdr {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    height: 54px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 20px;
+    background: #1d2b3a;
+    color: #ffffff;
+    font-weight: 700;
+    border-bottom: 2px solid #3b82f6;
+  }
+  article.msg {
+    position: relative;
+    margin: 12px 22px;
+    padding: 11px 16px;
+    border: 1px solid #cdd9e3;
+    border-radius: 7px;
+    background: #e9f0f7;
+  }
+  article.msg:nth-child(2n) {
+    background: #f5f0df;
+  }
+  article.msg strong {
+    display: block;
+    font-size: 16px;
+    margin-bottom: 3px;
+  }
+  pre.code-sample {
+    margin: 8px 0 0;
+    padding: 8px 10px;
+    border-radius: 5px;
+    background: #1f2730;
+    color: #e6edf3;
+    font: 13px/1.35 Consolas, monospace;
+    overflow: hidden;
+  }
+  .end-marker {
+    margin: 16px 22px;
+    padding: 14px 16px;
+    background: #d7f3e0;
+    border: 1px solid #86c79c;
+    border-radius: 6px;
+    font-weight: 700;
+  }
+  .loading-marker {
+    margin: 16px 22px;
+    padding: 14px 16px;
+    background: #fff3cd;
+    border: 1px solid #e0c46c;
+    border-radius: 6px;
+    font-weight: 700;
+  }
+  .blink-caret {
+    display: inline-block;
+    width: 3px;
+    height: 44px;
+    vertical-align: middle;
+    margin-left: 8px;
+    background: #111;
+  }
+  .pulse-dot {
+    display: inline-block;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    vertical-align: middle;
+    margin-left: 10px;
+    background: #2563eb;
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="heading">Scroll to PDF Scenario</h1>
+  <p class="desc" id="desc"></p>
+  <div class="controls" id="controls"></div>
+  <div id="stage"></div>
+</main>
+<script>
+const params = new URLSearchParams(location.search);
+const mode = params.get('mode') || 'standard';
+document.title = 'Ledge Grab Scenario - ' + mode;
+document.getElementById('heading').textContent = 'Scenario: ' + mode;
+
+const subjects = [
+  'Placement notes', 'Deliverable review', 'Handoff detail', 'Change request',
+  'Approved wording', 'Source check', 'Schedule decision', 'Release blocker',
+  'File format', 'Color notes', 'Viewport test', 'Playback detail',
+  'Final verification', 'Next owner'
+];
+const lines = [
+  'The current draft stays unchanged until the next review.',
+  'See the visible seam marker before approving the write.',
+  'Use the attached note to confirm the status of this sample.',
+  'Keep the readout short and report the limits of the check.'
+];
+
+function makeRow(n, opts = {}) {
+  const art = document.createElement('article');
+  art.className = 'msg';
+  const id = String(n).padStart(2, '0');
+  art.id = 'row-' + id;
+  const strong = document.createElement('strong');
+  strong.textContent = 'ROW ' + id + ' - ' + subjects[(n - 1) % subjects.length];
+  if (opts.caret && n === 11) {
+    const caret = document.createElement('span');
+    caret.className = 'blink-caret';
+    caret.id = 'caret';
+    strong.appendChild(caret);
+  }
+  if (opts.dot && (n === 14 || n === 24)) {
+    const dot = document.createElement('span');
+    dot.className = 'pulse-dot';
+    strong.appendChild(dot);
+  }
+  const span = document.createElement('span');
+  span.textContent = 'Item ' + String(511 + n * 427) + '. ' + lines[n % lines.length];
+  art.append(strong, span);
+  if (opts.code && n % 5 === 0) {
+    const pre = document.createElement('pre');
+    pre.className = 'code-sample';
+    pre.textContent = 'fn step_' + id + '() -> usize { ' + (n * 17) + ' }';
+    art.appendChild(pre);
+  }
+  return art;
+}
+
+function makeEnd(text = 'END OF THREAD') {
+  const d = document.createElement('div');
+  d.className = 'end-marker';
+  d.id = 'end';
+  d.textContent = text;
+  return d;
+}
+
+function addButton(label, fn) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.textContent = label;
+  b.onclick = fn;
+  document.getElementById('controls').appendChild(b);
+  return b;
+}
+
+const stage = document.getElementById('stage');
+const pane = document.createElement('div');
+pane.id = 'pane';
+pane.tabIndex = 0;
+pane.setAttribute('aria-label', 'Scenario pane');
+
+function jumpToRow(n) {
+  const el = document.getElementById('row-' + String(n).padStart(2, '0'));
+  if (!el) return;
+  const sticky = pane.querySelector('.sticky-hdr');
+  const stickyH = sticky ? sticky.offsetHeight : 0;
+  pane.scrollTop = el.offsetTop - stickyH - 8;
+  pane.focus({ preventScroll: true });
+}
+
+function jumpToBottom() {
+  pane.scrollTop = pane.scrollHeight - pane.clientHeight;
+  pane.focus({ preventScroll: true });
+}
+
+function resetTop() {
+  pane.scrollTop = 0;
+  pane.focus({ preventScroll: true });
+}
+
+if (mode === 'nested') {
+  const outer = document.createElement('div');
+  outer.id = 'outer-scroll';
+  outer.setAttribute('aria-label', 'Outer page');
+  for (let i = 1; i <= 4; i++) {
+    const c = document.createElement('div');
+    c.className = 'outer-card';
+    c.textContent = 'OUTER PAGE HEADER ' + String(i).padStart(2, '0');
+    outer.appendChild(c);
+  }
+  pane.className = 'nested-pane';
+  for (let n = 1; n <= 30; n++) pane.appendChild(makeRow(n));
+  pane.appendChild(makeEnd('END OF INNER PANE'));
+  outer.appendChild(pane);
+  for (let i = 5; i <= 14; i++) {
+    const c = document.createElement('div');
+    c.className = 'outer-card';
+    c.textContent = 'OUTER PAGE FOOTER ' + String(i).padStart(2, '0');
+    outer.appendChild(c);
+  }
+  stage.appendChild(outer);
+  addButton('Jump to row 10', () => { outer.scrollTop = 90; jumpToRow(10); });
+  addButton('Jump to bottom', jumpToBottom);
+  addButton('Reset to top', () => { outer.scrollTop = 0; resetTop(); });
+} else if (mode === 'sticky') {
+  const hdr = document.createElement('div');
+  hdr.className = 'sticky-hdr';
+  hdr.textContent = 'STICKY HEADER CHANNEL';
+  pane.appendChild(hdr);
+  for (let n = 1; n <= 30; n++) pane.appendChild(makeRow(n));
+  pane.appendChild(makeEnd());
+  stage.appendChild(pane);
+  addButton('Jump to row 10', () => jumpToRow(10));
+  addButton('Reset to top', resetTop);
+} else if (mode === 'delayed') {
+  for (let n = 1; n <= 20; n++) pane.appendChild(makeRow(n));
+  const loader = document.createElement('div');
+  loader.className = 'loading-marker';
+  loader.id = 'loader';
+  loader.textContent = 'Loading more messages...';
+  pane.appendChild(loader);
+  stage.appendChild(pane);
+  let loaded = false;
+  let timer = null;
+  pane.addEventListener('scroll', () => {
+    if (loaded || timer) return;
+    if (pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 40) {
+      timer = setTimeout(() => {
+        loaded = true;
+        loader.remove();
+        for (let n = 21; n <= 28; n++) pane.appendChild(makeRow(n));
+        pane.appendChild(makeEnd());
+      }, 1150);
+    }
+  });
+  addButton('Jump to row 08', () => jumpToRow(8));
+  addButton('Reset to top', resetTop);
+} else if (mode === 'blinking') {
+  for (let n = 1; n <= 30; n++) pane.appendChild(makeRow(n, { caret: true, dot: true }));
+  pane.appendChild(makeEnd());
+  stage.appendChild(pane);
+  let on = true;
+  setInterval(() => {
+    on = !on;
+    document.querySelectorAll('.blink-caret').forEach(el => {
+      el.style.opacity = on ? '1' : '0';
+    });
+    document.querySelectorAll('.pulse-dot').forEach(el => {
+      el.style.background = on ? '#2563eb' : '#ef4444';
+    });
+  }, 240);
+  addButton('Jump to row 10', () => jumpToRow(10));
+  addButton('Reset to top', resetTop);
+} else if (mode === 'bottom') {
+  for (let n = 1; n <= 26; n++) pane.appendChild(makeRow(n));
+  pane.appendChild(makeEnd());
+  stage.appendChild(pane);
+  addButton('Jump to bottom', jumpToBottom);
+  addButton('Reset to top', resetTop);
+  requestAnimationFrame(jumpToBottom);
+} else if (mode === 'nonscrollable') {
+  for (let n = 1; n <= 3; n++) pane.appendChild(makeRow(n));
+  pane.appendChild(makeEnd());
+  stage.appendChild(pane);
+  addButton('Reset to top', resetTop);
+} else if (mode === 'longchat') {
+  const hdr = document.createElement('div');
+  hdr.className = 'sticky-hdr';
+  hdr.textContent = 'STICKY HEADER LONG CHAT';
+  pane.appendChild(hdr);
+  for (let n = 1; n <= 35; n++) pane.appendChild(makeRow(n, { caret: true, dot: true, code: true }));
+  const loader = document.createElement('div');
+  loader.className = 'loading-marker';
+  loader.id = 'loader';
+  loader.textContent = 'Loading older tail...';
+  pane.appendChild(loader);
+  stage.appendChild(pane);
+  let loaded = false;
+  let timer = null;
+  pane.addEventListener('scroll', () => {
+    if (loaded || timer) return;
+    if (pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 40) {
+      timer = setTimeout(() => {
+        loaded = true;
+        loader.remove();
+        for (let n = 36; n <= 45; n++) pane.appendChild(makeRow(n, { dot: true, code: true }));
+        pane.appendChild(makeEnd());
+      }, 950);
+    }
+  });
+  let on = true;
+  setInterval(() => {
+    on = !on;
+    document.querySelectorAll('.pulse-dot').forEach(el => {
+      el.style.background = on ? '#2563eb' : '#10b981';
+    });
+  }, 280);
+  addButton('Jump to row 20', () => jumpToRow(20));
+  addButton('Reset to top', resetTop);
+} else {
+  for (let n = 1; n <= 36; n++) pane.appendChild(makeRow(n));
+  pane.appendChild(makeEnd());
+  stage.appendChild(pane);
+  addButton('Jump to row 12', () => jumpToRow(12));
+  addButton('Jump to bottom', jumpToBottom);
+  addButton('Reset to top', resetTop);
+}
+</script>
+</body>
+</html>

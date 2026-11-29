@@ -1,6 +1,8 @@
-# Windows desktop checks for the Scroll to PDF preview: launch messages, a full run
-# from message 06, Esc, covered and moving panes, and an uncertain seam. Run in the
-# signed-in user's session; it moves the real mouse and scrolls a real Edge window.
+# Windows desktop checks for the Scroll to PDF preview: launch messages, numbered-row
+# scenarios (mid-start, nested pane, sticky header, delayed loading, blinking elements,
+# already-at-bottom, non-scrollable, left monitor, long chat), Esc, covered/moving panes,
+# and uncertain seams.
+# Run in the signed-in user's interactive session; it moves the real mouse and scrolls Edge.
 #   powershell -File tests\scroll_pdf_e2e.ps1 -Exe target\debug\ledge-grab.exe -Out C:\tmp\lg-pdf
 param([string]$Exe, [string]$Out, [string[]]$Only = @())
 $ErrorActionPreference = "Stop"
@@ -10,6 +12,7 @@ Remove-Item $global:LogFile -ErrorAction SilentlyContinue
 . (Join-Path $PSScriptRoot "win_driver.ps1")
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $Exe = (Resolve-Path $Exe).Path
+$Verifier = (Resolve-Path (Join-Path $PSScriptRoot "verify_scroll_pdf.py")).Path
 $results = New-Object Collections.ArrayList
 $Title = "Ledge Grab Scroll to PDF Preview"
 $RUN = 0x8000 + 2
@@ -59,7 +62,6 @@ function Scenario-StartupClean {
 }
 
 function Scenario-StartupWhileRunning {
-    # Stand in for the installed app: a regular instance (own data folder).
     $regular = Start-Exe (Join-Path $Out "data-regular") @{}
     Wait-Until { Sensor $regular } 8000 "regular instance" | Out-Null
     Start-Sleep -Milliseconds 500
@@ -74,13 +76,13 @@ function Scenario-StartupWhileRunning {
     $regular.Kill()
 }
 
-function Start-Fixture([string]$file, [int]$x = 160, [int]$y = 10) {
+function Start-Fixture([string]$file, [string]$titlePrefix, [int]$x = 160, [int]$y = 10, [string]$query = "") {
     $profile = Join-Path $env:TEMP ("lg-edge-" + [guid]::NewGuid().ToString("N"))
-    $url = "file:///" + ((Join-Path $PSScriptRoot $file) -replace "\\", "/")
+    $url = "file:///" + ((Join-Path $PSScriptRoot $file) -replace "\\", "/") + $query
     $edge = "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
-    Start-Process $edge -ArgumentList "--user-data-dir=$profile", "--inprivate", "--disable-sync", "--no-first-run", "--no-default-browser-check", "--new-window", "--force-renderer-accessibility", "--window-position=$x,$y", "--window-size=1100,1000", $url | Out-Null
-    $h = Wait-Until { ([Drv]::Find(0, $null, "Ledge Grab Scroll to PDF"))[0] } 15000 "fixture window"
-    Start-Sleep -Milliseconds 1500
+    Start-Process $edge -ArgumentList "--user-data-dir=$profile", "--inprivate", "--disable-sync", "--no-first-run", "--no-default-browser-check", "--new-window", "--force-renderer-accessibility", "--window-position=$x,$y", "--window-size=1080,960", $url | Out-Null
+    $h = Wait-Until { ([Drv]::Find(0, $null, $titlePrefix))[0] } 15000 "fixture window"
+    Start-Sleep -Milliseconds 1400
     return $h
 }
 
@@ -107,7 +109,7 @@ function Select-Pane($sensor, $pane) {
     return @($l, $t, $rr, $b)
 }
 
-function Wait-Pdf($data, [int]$ms = 90000) {
+function Wait-Pdf($data, [int]$ms = 95000) {
     try {
         Wait-Until { $log = Preview-Log $data; if ($log -match "Scroll PDF saved|Scroll PDF: |Scroll PDF did not start") { $log } } $ms "Scroll PDF result"
     } catch { Preview-Log $data }
@@ -115,21 +117,55 @@ function Wait-Pdf($data, [int]$ms = 90000) {
 
 function Pdfs($data) { @(Get-ChildItem -Recurse (Join-Path $data "shots") -Filter *.pdf -ErrorAction SilentlyContinue) }
 
-function Run-Capture([string]$name, [string]$file, [scriptblock]$during = $null, [string]$start = "Start at message 06") {
+function Verify-Pdf(
+    [string]$pdfPath,
+    [string]$logPath,
+    [string]$prefix,
+    [int]$start,
+    [int]$end,
+    [string]$endMarker,
+    [string]$stickyMarker = "",
+    [string[]]$forbid = @(),
+    [int]$expectedWidth = 0
+) {
+    $argsList = @($Verifier, $pdfPath, "--prefix", $prefix, "--start", "$start", "--end", "$end", "--end-marker", $endMarker, "--log", $logPath)
+    if ($stickyMarker) { $argsList += @("--sticky-marker", $stickyMarker) }
+    foreach ($f in $forbid) { $argsList += @("--forbid", $f) }
+    if ($expectedWidth -gt 0) { $argsList += @("--expected-width", "$expectedWidth") }
+    $out = & python @argsList 2>&1
+    return @{ Ok = ($LASTEXITCODE -eq 0); Detail = ($out -join " ") }
+}
+
+function Run-Capture(
+    [string]$name,
+    [string]$file,
+    [scriptblock]$during = $null,
+    [string]$start = "Start at message 06",
+    [string]$query = "",
+    [string]$titlePrefix = "Ledge Grab Scroll to PDF",
+    [string]$paneName = "Test conversation",
+    [int]$winX = 160,
+    [int]$winY = 10,
+    [bool]$defocusBeforeSelect = $false
+) {
     $data = Join-Path $Out "data-$name"
     $pv = Start-Preview $data
     Ok-Dialog $pv.Dialog
     $sensor = Wait-Until { Sensor $pv.P } 5000 "preview ledge"
-    $h = Start-Fixture $file
+    $h = Start-Fixture $file $titlePrefix $winX $winY $query
     $r = [Drv]::Rect($h)
-    [Drv]::Click($r.L + 200, $r.T + 140)    # focus the page
+    [Drv]::Click($r.L + 160, $r.T + 140)
     Start-Sleep -Milliseconds 300
     if ($start) {
         $btn = UIA-Find $h $start
         $btn.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
         Start-Sleep -Milliseconds 400
     }
-    $pane = UIA-Find $h $(if ($file -like "*repeat*") { "Repeating conversation" } else { "Test conversation" })
+    $pane = UIA-Find $h $paneName
+    if ($defocusBeforeSelect) {
+        [Drv]::Click(250, 1410)
+        Start-Sleep -Milliseconds 250
+    }
     $sel = Select-Pane $sensor $pane
     Log ("$name selection " + ($sel -join ","))
     if ($during) { & $during $h $pane }
@@ -139,17 +175,88 @@ function Run-Capture([string]$name, [string]$file, [scriptblock]$during = $null,
     [Drv]::Capture($notch.L - 40, 0, $notch.R + 40, $notch.B + 40, (Join-Path $Out "$name-ledge.png"))
     $files = Pdfs $data
     foreach ($f in $files) { Copy-Item $f.FullName (Join-Path $Out ("$name - " + $f.Name)) }
-    Copy-Item (Join-Path $data "preview-launch.log") (Join-Path $Out "$name-launch.log") -ErrorAction SilentlyContinue
+    $logCopy = Join-Path $Out "$name-launch.log"
+    Copy-Item (Join-Path $data "preview-launch.log") $logCopy -ErrorAction SilentlyContinue
     [void][Drv]::PostMessage($h, $WM.CLOSE, [IntPtr]0, [IntPtr]0)
     $pv.P.Kill()
     $ended = ([regex]::Match($log, "Scroll PDF ended: [^\r\n]*")).Value
-    return @{ Log = $log; Files = $files; Ended = $ended }
+    $selWidth = $sel[2] - $sel[0]
+    return @{ Log = $log; LogPath = $logCopy; Files = $files; Ended = $ended; SelWidth = $selWidth }
 }
 
 function Scenario-Fixture06 {
     $r = Run-Capture "fixture06" "scroll_pdf_fixture.html"
     $full = @($r.Files | Where-Object { $_.Name -notmatch "partial" })
-    Result "fixture from message 06 saves a complete PDF" ($full.Count -eq 1 -and $r.Ended -match "NoMoreMovement") ("$($r.Ended); files: " + (($r.Files | ForEach-Object Name) -join ", "))
+    $v = if ($full.Count -eq 1) { Verify-Pdf $full[0].FullName $r.LogPath "MESSAGE" 6 26 "END OF TEST THREAD" "" @() $r.SelWidth } else { @{ Ok = $false; Detail = "no full pdf" } }
+    Result "fixture from message 06 saves complete verified PDF" ($full.Count -eq 1 -and $r.Ended -match "NoMoreMovement" -and $v.Ok) ("$($r.Ended); $($v.Detail)")
+}
+
+function Scenario-NumberedMidStart {
+    $r = Run-Capture "midstart" "scroll_pdf_scenarios.html" $null "Jump to row 12" "?mode=standard" "Ledge Grab Scenario - standard" "Scenario pane"
+    $full = @($r.Files | Where-Object { $_.Name -notmatch "partial" })
+    $v = if ($full.Count -eq 1) { Verify-Pdf $full[0].FullName $r.LogPath "ROW" 12 36 "END OF THREAD" "" @() $r.SelWidth } else { @{ Ok = $false; Detail = "no full pdf" } }
+    Result "numbered mid-start captures rows 12..36 once each in order" ($full.Count -eq 1 -and $r.Ended -match "NoMoreMovement" -and $v.Ok) ("$($r.Ended); $($v.Detail)")
+}
+
+function Scenario-NestedPane {
+    $r = Run-Capture "nested" "scroll_pdf_scenarios.html" $null "Jump to row 10" "?mode=nested" "Ledge Grab Scenario - nested" "Scenario pane"
+    $full = @($r.Files | Where-Object { $_.Name -notmatch "partial" })
+    $v = if ($full.Count -eq 1) { Verify-Pdf $full[0].FullName $r.LogPath "ROW" 10 30 "END OF INNER PANE" "" @("OUTER PAGE") $r.SelWidth } else { @{ Ok = $false; Detail = "no full pdf" } }
+    Result "nested scroll pane captures only inner rows 10..30" ($full.Count -eq 1 -and $v.Ok) ("$($r.Ended); $($v.Detail)")
+}
+
+function Scenario-StickyHeader {
+    $r = Run-Capture "sticky" "scroll_pdf_scenarios.html" $null "Jump to row 10" "?mode=sticky" "Ledge Grab Scenario - sticky" "Scenario pane"
+    $full = @($r.Files | Where-Object { $_.Name -notmatch "partial" })
+    $v = if ($full.Count -eq 1) { Verify-Pdf $full[0].FullName $r.LogPath "ROW" 10 30 "END OF THREAD" "STICKY HEADER CHANNEL" @() $r.SelWidth } else { @{ Ok = $false; Detail = "no full pdf" } }
+    Result "sticky header appears once with rows 10..30" ($full.Count -eq 1 -and $v.Ok) ("$($r.Ended); $($v.Detail)")
+}
+
+function Scenario-DelayedLoading {
+    $r = Run-Capture "delayed" "scroll_pdf_scenarios.html" $null "Jump to row 08" "?mode=delayed" "Ledge Grab Scenario - delayed" "Scenario pane"
+    $full = @($r.Files | Where-Object { $_.Name -notmatch "partial" })
+    $v = if ($full.Count -eq 1) { Verify-Pdf $full[0].FullName $r.LogPath "ROW" 8 28 "END OF THREAD" "" @("Loading more") $r.SelWidth } else { @{ Ok = $false; Detail = "no full pdf" } }
+    Result "delayed loading retries and captures rows 08..28" ($full.Count -eq 1 -and $v.Ok) ("$($r.Ended); $($v.Detail)")
+}
+
+function Scenario-BlinkingElement {
+    $r = Run-Capture "blinking" "scroll_pdf_scenarios.html" $null "Jump to row 10" "?mode=blinking" "Ledge Grab Scenario - blinking" "Scenario pane"
+    $full = @($r.Files | Where-Object { $_.Name -notmatch "partial" })
+    $v = if ($full.Count -eq 1) { Verify-Pdf $full[0].FullName $r.LogPath "ROW" 10 30 "END OF THREAD" "" @() $r.SelWidth } else { @{ Ok = $false; Detail = "no full pdf" } }
+    Result "blinking caret and dot do not cause UnstableFrame" ($full.Count -eq 1 -and $v.Ok) ("$($r.Ended); $($v.Detail)")
+}
+
+function Scenario-AlreadyAtBottom {
+    $r = Run-Capture "bottom" "scroll_pdf_scenarios.html" $null "Jump to bottom" "?mode=bottom" "Ledge Grab Scenario - bottom" "Scenario pane"
+    $full = @($r.Files | Where-Object { $_.Name -notmatch "partial" })
+    $v = if ($full.Count -eq 1) { Verify-Pdf $full[0].FullName $r.LogPath "ROW" 23 26 "END OF THREAD" "" @() $r.SelWidth } else { @{ Ok = $false; Detail = "no full pdf" } }
+    Result "already-at-bottom start saves complete PDF (AlreadyAtBottom)" ($full.Count -eq 1 -and $r.Ended -match "AlreadyAtBottom" -and $v.Ok) ("$($r.Ended); $($v.Detail)")
+}
+
+function Scenario-NonScrollable {
+    $r = Run-Capture "nonscrollable" "scroll_pdf_scenarios.html" $null $null "?mode=nonscrollable" "Ledge Grab Scenario - nonscrollable" "Scenario pane"
+    Result "non-scrollable pane reports error and saves no PDF" ($r.Files.Count -eq 0 -and $r.Log -match "Pane did not scroll" -and $r.Ended -match "NoMovementFromStart") ("$($r.Ended); files=$($r.Files.Count)")
+}
+
+function Scenario-LeftMonitor {
+    $left = [Windows.Forms.Screen]::AllScreens | Where-Object { $_.Bounds.X -lt 0 } | Select-Object -First 1
+    if (-not $left) {
+        Result "left-monitor unfocused window" $true "SKIPPED (no negative-X secondary monitor attached)"
+        return
+    }
+    $x = $left.Bounds.X + 80
+    $y = $left.Bounds.Y + 40
+    $r = Run-Capture "leftmon" "scroll_pdf_scenarios.html" $null "Jump to row 12" "?mode=standard" "Ledge Grab Scenario - standard" "Scenario pane" $x $y $true
+    $full = @($r.Files | Where-Object { $_.Name -notmatch "partial" })
+    $v = if ($full.Count -eq 1) { Verify-Pdf $full[0].FullName $r.LogPath "ROW" 12 36 "END OF THREAD" "" @() $r.SelWidth } else { @{ Ok = $false; Detail = "no full pdf" } }
+    Result "left-monitor unfocused pane focuses target and captures rows 12..36 at exact scale" ($full.Count -eq 1 -and $v.Ok) ("$($r.Ended); $($v.Detail)")
+}
+
+function Scenario-LongChat {
+    $r = Run-Capture "longchat" "scroll_pdf_scenarios.html" $null "Jump to row 20" "?mode=longchat" "Ledge Grab Scenario - longchat" "Scenario pane"
+    $full = @($r.Files | Where-Object { $_.Name -notmatch "partial" })
+    $v = if ($full.Count -eq 1) { Verify-Pdf $full[0].FullName $r.LogPath "ROW" 20 45 "END OF THREAD" "STICKY HEADER LONG CHAT" @("Loading older") $r.SelWidth } else { @{ Ok = $false; Detail = "no full pdf" } }
+    Result "long chat with sticky header, blink, and delayed load saves rows 20..45" ($full.Count -eq 1 -and $v.Ok) ("$($r.Ended); $($v.Detail)")
 }
 
 function Scenario-Esc {
@@ -179,11 +286,11 @@ function Scenario-Moving {
 }
 
 function Scenario-Seam {
-    $r = Run-Capture "seam" "scroll_pdf_repeat.html" $null $null
+    $r = Run-Capture "seam" "scroll_pdf_repeat.html" $null $null $null "Ledge Grab Scroll to PDF uncertain seam test" "Repeating conversation"
     Result "identical rows: uncertain seam stops and labels partial" (@($r.Files | Where-Object { $_.Name -match "partial" }).Count -eq 1 -and $r.Ended -match "NoSafeOverlap") ("$($r.Ended); files: " + (($r.Files | ForEach-Object Name) -join ", "))
 }
 
-$all = "StartupClean", "StartupWhileRunning", "Fixture06", "Esc", "Covered", "Moving", "Seam"
+$all = "StartupClean", "StartupWhileRunning", "Fixture06", "NumberedMidStart", "NestedPane", "StickyHeader", "DelayedLoading", "BlinkingElement", "AlreadyAtBottom", "NonScrollable", "LeftMonitor", "LongChat", "Esc", "Covered", "Moving", "Seam"
 foreach ($s in $all) {
     if ($Only.Count -and $Only -notcontains $s) { continue }
     Log "== $s"

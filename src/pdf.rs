@@ -144,6 +144,77 @@ mod tests {
     }
 
     #[test]
+    fn scroll_pdf_stitches_fixture_frames_into_letter_pdf() {
+        use crate::scroll_pdf_core::{PushOutcome, Stitcher};
+        if let Some(dir) = std::env::var_os("LEDGE_GRAB_FIXTURE_FRAMES_DIR") {
+            let mut files: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("png"))
+                .collect();
+            files.sort();
+            assert!(!files.is_empty());
+            let first = crate::store::decode_png(&std::fs::read(&files[0]).unwrap()).unwrap();
+            let (w, h) = (first.w as usize, first.h as usize);
+            let mut st = Stitcher::new(first.px, w, h, 48_000, 72_000_000);
+            for path in &files[1..] {
+                let f = crate::store::decode_png(&std::fs::read(path).unwrap()).unwrap();
+                match st.push(f.px) {
+                    PushOutcome::Advanced | PushOutcome::Still => {}
+                    other => panic!("unexpected stitch outcome {other:?} on {}", path.display()),
+                }
+            }
+            let stitched = Frame { w: st.width as i32, h: st.total_h as i32, px: st.stitched };
+            let (pdf, count) = super::scroll_pages(&stitched).unwrap();
+            assert!(count >= 1);
+            assert!(pdf.starts_with(b"%PDF"));
+            if let Some(out_path) = std::env::var_os("LEDGE_GRAB_SAMPLE_PDF") {
+                std::fs::write(out_path, &pdf).unwrap();
+            }
+            return;
+        }
+
+        // Default self-contained multi-page test with sticky header + blink + delayed tail.
+        let (w, h, total) = (300usize, 320usize, 1100usize);
+        let stride = w * 4;
+        let mut sheet = vec![250u8; total * stride];
+        for y in 0..total {
+            if y % 37 < 24 {
+                for x in 20..w - 20 {
+                    let v = if (x * 17 ^ y * 53) % 13 < 4 { 20 } else { 246 };
+                    let i = (y * w + x) * 4;
+                    sheet[i..i + 3].fill(v);
+                }
+            }
+        }
+        let mut hdr = vec![40u8; 36 * stride];
+        for y in 10..26 {
+            for x in 30..180 {
+                if (x + y) % 3 == 0 {
+                    let i = (y * w + x) * 4;
+                    hdr[i..i + 3].fill(240);
+                }
+            }
+        }
+        let shot = |top: usize| {
+            let mut px = Vec::with_capacity(h * stride);
+            px.extend_from_slice(&hdr);
+            px.extend_from_slice(&sheet[(36 + top) * stride..(top + h) * stride]);
+            px
+        };
+        let mut st = Stitcher::new(shot(0), w, h, 48_000, 72_000_000);
+        for top in [120, 240, 360, 500, 650, 780] {
+            assert_eq!(st.push(shot(top)), PushOutcome::Advanced);
+        }
+        assert_eq!(st.sticky_bars(), (36, 0));
+        let stitched = Frame { w: st.width as i32, h: st.total_h as i32, px: st.stitched };
+        let (pdf, count) = super::scroll_pages(&stitched).unwrap();
+        assert!(count >= 3);
+        let raw = String::from_utf8_lossy(&pdf);
+        assert_eq!(raw.matches("[0 0 612 792]").count(), count);
+    }
+
+    #[test]
     fn png_round_trip() {
         let mut f = Frame::new(33, 17);
         f.px.chunks_exact_mut(4).enumerate().for_each(|(i, p)| p.copy_from_slice(&[i as u8, (i * 3) as u8, (i * 5) as u8, 255]));
