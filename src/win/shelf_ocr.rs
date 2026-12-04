@@ -1,6 +1,6 @@
 //! One local background OCR job at a time. Pending jobs carry IDs, not images.
 use super::{App, Notch, View, Work, post, read_shot};
-use crate::{ocr, search, store};
+use crate::{ocr, redaction_presets::Presets, search, store};
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, atomic::{AtomicU64, Ordering::Relaxed}};
 use windows::Win32::Foundation::RECT;
@@ -10,6 +10,7 @@ pub(super) struct ShelfOcr {
     pending: VecDeque<Job>,
     active: Option<i64>,
     generation: Arc<AtomicU64>,
+    index_toggle_epoch: u64,
     batch: Option<OcrBatch>,
     status: &'static str,
 }
@@ -25,6 +26,9 @@ pub(super) struct Finished {
     id: i64,
     generation: u64,
     backfill: bool,
+    named: bool,
+    capture_epoch: Option<u64>,
+    presets: Arc<Presets>,
     title: Option<String>,
     body: Result<Option<search::SanitizedText>, ocr::ScanError>,
 }
@@ -39,12 +43,22 @@ struct OcrBatch {
 }
 
 impl App {
-    pub(super) fn ocr_epoch(&self) -> Option<u64> {
+    fn ocr_epoch(&self) -> Option<u64> {
         self.store.search_enabled.then(|| self.shelf_ocr.generation.load(Relaxed))
     }
 
-    pub(super) fn queue_ocr(&mut self, id: i64, named: bool, index_generation: Option<u64>) {
-        let index_generation = index_generation.filter(|&epoch| Some(epoch) == self.ocr_epoch());
+    // A PNG save queued before a policy reload should index under the new rules.
+    // An off/on switch during that save, however, still cancels its index write.
+    pub(super) fn ocr_capture_epoch(&self) -> Option<u64> {
+        self.store.search_enabled.then_some(self.shelf_ocr.index_toggle_epoch)
+    }
+
+    pub(super) fn queue_ocr(&mut self, id: i64, named: bool, capture_epoch: Option<u64>) {
+        let index_generation = if capture_epoch == self.ocr_capture_epoch() && capture_epoch.is_some() {
+            self.ocr_epoch()
+        } else {
+            None
+        };
         if index_generation.is_some() || named {
             self.shelf_ocr.pending.push_front(Job { id, named, backfill: false, index_generation });
             self.kick_ocr();
@@ -56,12 +70,43 @@ impl App {
             self.shelf_ocr.status = "Could not update the search index";
             return false;
         }
+        self.shelf_ocr.index_toggle_epoch = self.shelf_ocr.index_toggle_epoch.wrapping_add(1);
         self.shelf_ocr.generation.fetch_add(1, Relaxed);
         self.shelf_ocr.pending.retain(|job| !job.backfill && job.named);
         self.shelf_ocr.batch = None;
         self.shelf_ocr.status = if on { "New screenshots are searchable" } else { "Index cleared" };
         self.kick_ocr();
         true
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn reload_ocr_rules(&mut self) {
+        match self.store.reload_ocr_policy() {
+            Ok(true) => {
+                self.shelf_ocr.generation.fetch_add(1, Relaxed);
+                let generation = self.ocr_epoch();
+                self.shelf_ocr.pending.retain_mut(|job| {
+                    // Only revisit recent captures already queued, not backfill.
+                    if job.backfill {
+                        return false;
+                    }
+                    if job.index_generation.is_some() {
+                        job.index_generation = generation;
+                    }
+                    job.named || job.index_generation.is_some()
+                });
+                self.shelf_ocr.batch = None;
+                self.shelf_ocr.status = "Rules applied · index reset";
+                self.kick_ocr();
+            }
+            Ok(false) => {
+                if !self.ocr_backfilling() && self.shelf_ocr.batch.is_none() {
+                    self.shelf_ocr.status = "Rules unchanged";
+                }
+            }
+            Err(()) => {}
+        }
     }
 
     pub fn start_ocr_backfill(&mut self) {
@@ -119,6 +164,7 @@ impl App {
                 continue;
             }
             let main = self.main.0 as isize;
+            let capture_epoch = if index { self.ocr_capture_epoch() } else { None };
             let epoch = self.shelf_ocr.generation.clone();
             let generation = epoch.load(Relaxed);
             self.shelf_ocr.active = Some(id);
@@ -156,16 +202,26 @@ impl App {
                         Ok(None)
                     }
                 })();
-                post(main, Work::Indexed(Finished { id, generation, title, body, backfill }));
+                post(main, Work::Indexed(Finished { id, generation, backfill, named, capture_epoch, presets, title, body }));
             });
             return;
         }
     }
 
     pub(super) fn finish_ocr(&mut self, n: &mut Notch, result: Finished) {
-        let Finished { id, generation, title, body, backfill } = result;
+        let Finished { id, generation, backfill, named, capture_epoch, presets, title, body } = result;
         self.shelf_ocr.active = None;
         self.jobs -= 1;
+        // A toggle alone may keep a filename. A changed policy must discard
+        // even the old title, which could contain a newly protected term.
+        if self.store.presets.as_ref().is_none_or(|p| !Arc::ptr_eq(p, &presets)) {
+            if !backfill && self.store.get(id).is_some() {
+                self.queue_ocr(id, named, capture_epoch);
+            }
+            self.kick_ocr();
+            if n.view == View::Settings { n.repaint(); }
+            return;
+        }
         if let Some(t) = title.filter(|_| !n.modal) {
             self.name(id, &t);
         }

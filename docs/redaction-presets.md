@@ -1,7 +1,8 @@
 # Local redaction rules and batch review
 
 In Windows Ledge Grab, open **Settings → Redaction rules**. Edit the local
-`redaction-presets.txt` in your text editor, then restart Ledge Grab. Use one
+`redaction-presets.txt` in your text editor, save it, then click **Reload rules**
+in Settings. No restart needed. Use one
 literal rule per line. Blank lines and lines beginning with `#` are ignored.
 
 ```text
@@ -16,14 +17,17 @@ near address punctuation, and checks term boundaries so a name doesn't match
 in the middle of a different word. A domain rule can match an actual subdomain.
 The built-in detectors still run. The same rules screen B-mode suggestions,
 future OCR filenames, and the terms kept in the shelf search index. If the
-file is invalid, Settings reports it and the app pauses indexing and automatic
-OCR naming until you fix it and restart. The overlay can still show built-in
-suggestions, but tells you the rules need fixing.
+file is invalid on reload, Settings shows the error and the last valid rules
+and index stay in use. If there has not been a valid load in this session,
+indexing and automatic OCR naming stay paused until you fix the file and
+reload. The overlay can still show built-in suggestions in that case.
 
 ### What happens to search on upgrade?
 
-The first start after upgrading, or the next start after changing the rules,
-clears the old OCR term index. It does **not** delete, rename or re-encode any
+The first start after upgrading, or a successful **Reload rules** with a changed
+policy hash, clears the old OCR term index. Reloading an unchanged or invalid
+file never clears it. A rule change stops any in-flight manual backfill; start
+it again when ready. It does **not** delete, rename or re-encode any
 captures, or change shelf order, dates, pins, Hidden state or the index toggle.
 New shots are still indexed when the switch is on. To bring older shots back
 into search, run **Index existing shots** manually. Outdated terms stop matching;

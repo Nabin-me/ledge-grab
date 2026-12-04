@@ -110,6 +110,7 @@ pub enum Btn {
     IndexToggle,
     IndexExisting,
     PresetRules,
+    ReloadRules,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -970,6 +971,7 @@ impl Notch {
                 let fy = h - PAD - 32.0;
                 b(&mut v, Btn::Close, R::new(PAD, fy, 36.0, 32.0));
                 b(&mut v, Btn::PresetRules, R::new(PAD + 43.0, fy, 120.0, 32.0));
+                b(&mut v, Btn::ReloadRules, R::new(PAD + 171.0, fy, 100.0, 32.0));
                 b(&mut v, Btn::Quit, R::new(right - 68.0, fy, 68.0, 32.0));
             }
             View::Rec => b(&mut v, Btn::StopRec, R::new(0.0, 0.0, w, h)),
@@ -1453,7 +1455,8 @@ impl Notch {
                     if !status.is_empty() || app.store.search_enabled {
                         let status = if status.is_empty() { "Switch off to clear".into() } else { status };
                         let limit = if app.store.search_enabled { 150.0 } else { 250.0 };
-                        c.text(&fitted(&app.g, &status, 10.0, limit), R::new(x, r.y + 15.0, limit, 14.0), 10.0, DIM, 1.0, Align::Left);
+                        let ink = if app.store.preset_error.is_some() { RED } else { DIM };
+                        c.text(&fitted(&app.g, &status, 10.0, limit), R::new(x, r.y + 15.0, limit, 14.0), 10.0, ink, 1.0, Align::Left);
                     }
                 }
                 pill(Btn::IndexExisting, if app.ocr_backfilling() { "Indexing…" } else { "Index existing shots" }, INK);
@@ -1466,9 +1469,7 @@ impl Notch {
                 }
                 round(Btn::Close, glyph::BACK, INK);
                 pill(Btn::PresetRules, "Redaction rules", INK);
-                if let Some(r) = at(Btn::PresetRules) {
-                    c.text("Restart to apply", R::new(r.x + r.w + 8.0, r.y, 112.0, r.h), 11.0, DIM, 1.0, Align::Left);
-                }
+                pill(Btn::ReloadRules, "Reload rules", if app.store.preset_error.is_some() { RED } else { INK });
                 pill(Btn::Quit, "Quit", if hover(Btn::Quit) { RED } else { DIM });
             }
         }
@@ -2167,6 +2168,10 @@ impl Notch {
             }
             Btn::IndexExisting => {
                 app.start_ocr_backfill();
+                self.repaint();
+            }
+            Btn::ReloadRules => {
+                app.reload_ocr_rules();
                 self.repaint();
             }
             Btn::PresetRules => {

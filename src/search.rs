@@ -18,6 +18,7 @@ pub fn sanitize(words: &[Word]) -> SanitizedText {
     sanitize_with_presets(words, &Presets::default())
 }
 
+#[inline(never)]
 pub fn sanitize_with_presets(words: &[Word], presets: &Presets) -> SanitizedText {
     let hidden = secrets::sensitive_words(words, presets);
     let mut terms = String::new();
@@ -46,6 +47,8 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
 
 /// Search data is derived and may have been screened by an obsolete policy.
 #[cfg(any(windows, test))]
+#[cold]
+#[inline(never)]
 pub fn apply_redaction_policy(db: &Connection, policy: &str) -> rusqlite::Result<()> {
     use rusqlite::OptionalExtension;
     let previous: Option<String> = db.query_row(

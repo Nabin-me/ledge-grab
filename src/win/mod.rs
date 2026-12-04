@@ -580,7 +580,7 @@ impl App {
         };
         let id = self.store.add_unsaved(&path, &thumb, app).ok()?;
         let main = self.main.0 as isize;
-        let index_generation = self.ocr_epoch();
+        let index_generation = self.ocr_capture_epoch();
         std::thread::spawn(move || {
             let ok = !save_should_fail() && store::write_file(&path, &store::encode_png(&f)).is_ok();
             note(&format!("saved_ms {:.1} {ok}", t.elapsed().as_secs_f64() * 1e3));
@@ -1638,6 +1638,32 @@ pub(crate) fn attach_parent_console() {
     }
     unsafe {
         let _ = AttachConsole(u32::MAX);
+    }
+}
+
+/// The CLI prints ASCII statuses to an attached console or a redirected pipe.
+#[cold]
+#[inline(never)]
+pub(crate) fn cli_line(text: &str, stderr: bool) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(kind: u32) -> *mut std::ffi::c_void;
+        fn WriteFile(
+            file: *mut std::ffi::c_void, bytes: *const u8, size: u32,
+            written: *mut u32, overlapped: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    let mut text = text.as_bytes();
+    unsafe {
+        let file = GetStdHandle(if stderr { (-12i32) as u32 } else { (-11i32) as u32 });
+        while !text.is_empty() && !file.is_null() && file as isize != -1 {
+            let mut written = 0;
+            if WriteFile(file, text.as_ptr(), text.len() as u32, &mut written, std::ptr::null_mut()) == 0 || written == 0 {
+                break;
+            }
+            let Some(remaining) = text.get(written as usize..) else { break };
+            text = remaining;
+        }
     }
 }
 

@@ -75,7 +75,8 @@ fn main() {
             // the invoking terminal for CLI status, without creating a window.
             win::attach_parent_console();
             if let Err(err) = export_redaction::cli(args) {
-                eprintln!("{err}");
+                win::cli_line(err, true);
+                win::cli_line("\n", true);
                 std::process::exit(1);
             }
             return;

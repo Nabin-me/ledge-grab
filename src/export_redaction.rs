@@ -6,12 +6,11 @@ use crate::redaction_presets::Presets;
 #[cfg(windows)]
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const MAX_PIXELS: usize = 32 * 1024 * 1024;
-const MAX_PNG_BYTES: usize = 128 * 1024 * 1024;
+use crate::store::EXPORT_PNG_BYTES;
 const MAX_SHOTS: usize = 99;
 const MAX_WORDS: usize = 100_000;
 const OPAQUE_BLACK: [u8; 4] = [0, 0, 0, 255];
@@ -37,7 +36,7 @@ impl ShotStatus {
         match self {
             Self::Scanned => "Scanned",
             Self::NeedsReview { .. } => "Needs review",
-            Self::CouldNotScan(_) => "Couldn’t scan",
+            Self::CouldNotScan(_) => "Couldn't scan",
         }
     }
 }
@@ -65,113 +64,44 @@ impl ShotExport {
     }
 }
 
-fn checked_bytes(w: i32, h: i32) -> Option<usize> {
-    let w = usize::try_from(w).ok()?;
-    let h = usize::try_from(h).ok()?;
-    let count = w.checked_mul(h)?;
-    (count > 0 && count <= MAX_PIXELS).then_some(count * 4)
-}
-
-fn valid_frame(f: &Frame) -> bool {
-    checked_bytes(f.w, f.h) == Some(f.px.len())
-}
-
-fn alloc_bytes(n: usize) -> Result<Vec<u8>, ScanFailure> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(n).map_err(|_| ScanFailure::Failed)?;
-    Ok(out)
-}
-
-fn white(c: u8, a: u8) -> u8 {
-    let a = u32::from(a);
-    ((u32::from(c) * a + 255 * (255 - a)) / 255) as u8
-}
-
 #[cfg(test)]
 fn opaque_copy(f: &Frame) -> Result<Frame, ScanFailure> {
-    if !valid_frame(f) {
+    let n = usize::try_from(f.w).ok().and_then(|w| w.checked_mul(usize::try_from(f.h).ok()?))
+        .and_then(|n| n.checked_mul(4)).filter(|n| *n > 0 && *n <= EXPORT_PNG_BYTES)
+        .ok_or(ScanFailure::InvalidImage)?;
+    if f.px.len() != n {
         return Err(ScanFailure::InvalidImage);
     }
-    let mut px = alloc_bytes(f.px.len())?;
-    for p in f.px.chunks_exact(4) {
-        px.extend_from_slice(&[white(p[0], p[3]), white(p[1], p[3]), white(p[2], p[3]), 255]);
+    let mut out = f.clone();
+    for p in out.px.chunks_exact_mut(4) {
+        let a = u32::from(p[3]);
+        for c in &mut p[..3] {
+            *c = ((u32::from(*c) * a + 255 * (255 - a)) / 255) as u8;
+        }
+        p[3] = 255;
     }
-    Ok(Frame { w: f.w, h: f.h, px })
+    Ok(out)
 }
 
 fn decode_png(bytes: &[u8]) -> Result<Frame, ScanFailure> {
-    if bytes.len() > MAX_PNG_BYTES {
-        return Err(ScanFailure::InvalidImage);
-    }
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
-    let mut reader = decoder.read_info().map_err(|_| ScanFailure::InvalidImage)?;
-    // A static shot is required. Never scan the first frame of an animation
-    // and imply its other frames were also processed.
-    if reader.info().animation_control.is_some() {
-        return Err(ScanFailure::InvalidImage);
-    }
-    let w = i32::try_from(reader.info().width).map_err(|_| ScanFailure::InvalidImage)?;
-    let h = i32::try_from(reader.info().height).map_err(|_| ScanFailure::InvalidImage)?;
-    let max = checked_bytes(w, h).ok_or(ScanFailure::InvalidImage)?;
-    let size = reader.output_buffer_size().filter(|n| *n > 0 && *n <= max)
-        .ok_or(ScanFailure::InvalidImage)?;
-    let mut decoded = alloc_bytes(size)?;
-    decoded.resize(size, 0);
-    let frame = reader.next_frame(&mut decoded).map_err(|_| ScanFailure::InvalidImage)?;
-    reader.finish().map_err(|_| ScanFailure::InvalidImage)?;
-    let channels = frame.color_type.samples();
-    if frame.width != w as u32 || frame.height != h as u32 || frame.bit_depth != png::BitDepth::Eight
-        || frame.color_type == png::ColorType::Indexed || frame.buffer_size() != max / 4 * channels {
-        return Err(ScanFailure::InvalidImage);
-    }
-    let mut px = alloc_bytes(max)?;
-    for p in decoded[..frame.buffer_size()].chunks_exact(channels) {
-        let bgra = match p {
-            [r, g, b] => [*b, *g, *r, 255],
-            [r, g, b, a] => [white(*b, *a), white(*g, *a), white(*r, *a), 255],
-            [v] => [*v, *v, *v, 255],
-            [v, a] => {
-                let c = white(*v, *a);
-                [c, c, c, 255]
-            }
-            _ => return Err(ScanFailure::InvalidImage),
-        };
-        px.extend_from_slice(&bgra);
-    }
-    Ok(Frame { w, h, px })
+    crate::store::decode_png_for_export(bytes).ok_or(ScanFailure::InvalidImage)
 }
 
 fn read_png(path: &Path) -> Result<Frame, ScanFailure> {
-    if !path.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("png"))
-        || !fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_PNG_BYTES as u64)
-    {
+    if !path.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("png")) {
         return Err(ScanFailure::InvalidImage);
     }
-    let file = File::open(path).map_err(|_| ScanFailure::InvalidImage)?;
-    let mut data = Vec::new();
-    file.take(MAX_PNG_BYTES as u64 + 1).read_to_end(&mut data).map_err(|_| ScanFailure::InvalidImage)?;
-    decode_png(&data)
+    let bytes = crate::preset_config::read_limited(path, EXPORT_PNG_BYTES)
+        .map_err(|_| ScanFailure::InvalidImage)?;
+    decode_png(&bytes)
 }
 
-/// Opaque lossless export; encode only the pixels, never source metadata.
-pub fn encode_png(f: &Frame) -> Result<Vec<u8>, ScanFailure> {
-    if !valid_frame(f) {
+/// The scanner returns flattened export pixels. Refuse any unexpected alpha.
+fn encode_png(f: &Frame) -> Result<Vec<u8>, ScanFailure> {
+    if f.px.len() > EXPORT_PNG_BYTES || f.px.chunks_exact(4).any(|p| p[3] != 255) {
         return Err(ScanFailure::InvalidImage);
     }
-    let mut rgb = alloc_bytes(f.px.len() / 4 * 3)?;
-    for p in f.px.chunks_exact(4) {
-        rgb.extend_from_slice(&[white(p[2], p[3]), white(p[1], p[3]), white(p[0], p[3])]);
-    }
-    let mut out = Vec::new();
-    let mut encoder = png::Encoder::new(&mut out, f.w as u32, f.h as u32);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_compression(png::Compression::Fast);
-    let mut writer = encoder.write_header().map_err(|_| ScanFailure::Failed)?;
-    writer.write_image_data(&rgb).map_err(|_| ScanFailure::Failed)?;
-    writer.finish().map_err(|_| ScanFailure::Failed)?;
-    Ok(out)
+    crate::store::try_encode_png(f).ok_or(ScanFailure::Failed)
 }
 
 fn clip_rect(f: &Frame, r: [f32; 4], pad: f32) -> Option<[usize; 4]> {
@@ -192,6 +122,8 @@ fn clip_rect(f: &Frame, r: [f32; 4], pad: f32) -> Option<[usize; 4]> {
     (left < right && top < bottom).then_some([left, top, right, bottom])
 }
 
+#[cold]
+#[inline(never)]
 fn paint_masks(f: &mut Frame, boxes: Vec<[f32; 4]>, cancelled: &mut dyn FnMut() -> bool)
     -> Result<usize, ScanFailure>
 {
@@ -221,6 +153,8 @@ fn paint_masks(f: &mut Frame, boxes: Vec<[f32; 4]>, cancelled: &mut dyn FnMut() 
     Ok(unique.len())
 }
 
+#[cold]
+#[inline(never)]
 fn scan_owned(
     mut frame: Frame,
     presets: &Presets,
@@ -277,6 +211,8 @@ fn scan(frame: &Frame, presets: &Presets, mut cancelled: impl FnMut() -> bool) -
 }
 
 /// Blocking read-only scan using the same decoder and pixels as the exported PNG.
+#[cold]
+#[inline(never)]
 pub fn scan_png(path: &Path, presets: &Presets, cancelled: &mut dyn FnMut() -> bool) -> ShotExport {
     if cancelled() {
         return ShotExport::CouldNotScan(ScanFailure::Cancelled);
@@ -287,13 +223,22 @@ pub fn scan_png(path: &Path, presets: &Presets, cancelled: &mut dyn FnMut() -> b
     }
 }
 
-struct StagedDir(Option<PathBuf>);
+struct StagedDir {
+    path: Option<PathBuf>,
+    created: [bool; MAX_SHOTS],
+}
+
+fn numbered_file(index: usize) -> [u8; 15] {
+    let mut name = *b"00-redacted.png";
+    name[0] += (index / 10) as u8;
+    name[1] += (index % 10) as u8;
+    name
+}
 
 impl StagedDir {
     fn new(parent: &Path) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default().as_nanos();
+        let stamp = crate::store::now_ms();
         for _ in 0..32 {
             let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
             let path = parent.join(format!(".ledge-redaction-{}-{stamp:x}-{sequence:x}.part", std::process::id()));
@@ -306,78 +251,93 @@ impl StagedDir {
                 builder
             };
             match builder.create(&path) {
-                Ok(()) => return Ok(Self(Some(path))),
+                Ok(()) => return Ok(Self { path: Some(path), created: [false; MAX_SHOTS] }),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(err),
             }
         }
-        Err(io::Error::new(io::ErrorKind::AlreadyExists, "staging directory unavailable"))
+        Err(io::ErrorKind::AlreadyExists.into())
     }
 
     fn path(&self) -> &Path {
-        self.0.as_deref().expect("unpublished staging path")
+        self.path.as_deref().expect("unpublished staging path")
     }
 
-    fn publish(mut self, dest: &Path) -> io::Result<()> {
-        rename_new_directory(self.path(), dest)?;
-        self.0 = None;
-        Ok(())
+    fn publish(mut self, dest: &Path) -> bool {
+        if rename_new_directory(self.path(), dest) {
+            self.path = None;
+            true
+        } else {
+            false
+        }
     }
 }
 
 impl Drop for StagedDir {
     fn drop(&mut self) {
-        if let Some(path) = &self.0 {
-            let _ = fs::remove_dir_all(path);
+        if let Some(path) = &self.path {
+            for (i, _) in self.created.iter().enumerate().filter(|(_, created)| **created) {
+                let name = numbered_file(i + 1);
+                if let Ok(name) = std::str::from_utf8(&name) {
+                    let _ = fs::remove_file(path.join(name));
+                }
+            }
+            // Only touch our tracked files. Never recursively remove data.
+            let _ = fs::remove_dir(path);
         }
     }
 }
 
 #[cfg(windows)]
-fn rename_new_directory(src: &Path, dest: &Path) -> io::Result<()> {
+#[cold]
+#[inline(never)]
+fn rename_new_directory(src: &Path, dest: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Storage::FileSystem::MoveFileW;
     use windows::core::PCWSTR;
     let wide = |p: &Path| p.as_os_str().encode_wide().chain(std::iter::once(0)).collect::<Vec<_>>();
     let (src, dest) = (wide(src), wide(dest));
     // MoveFile, unlike MoveFileEx(REPLACE_EXISTING), does not replace an existing target.
-    unsafe { MoveFileW(PCWSTR(src.as_ptr()), PCWSTR(dest.as_ptr())) }.map_err(io::Error::other)
+    unsafe { MoveFileW(PCWSTR(src.as_ptr()), PCWSTR(dest.as_ptr())) }.is_ok()
 }
 
 #[cfg(target_os = "linux")]
-fn rename_new_directory(src: &Path, dest: &Path) -> io::Result<()> {
+fn rename_new_directory(src: &Path, dest: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
-    let src = std::ffi::CString::new(src.as_os_str().as_bytes()).map_err(io::Error::other)?;
-    let dest = std::ffi::CString::new(dest.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    let (Ok(src), Ok(dest)) = (std::ffi::CString::new(src.as_os_str().as_bytes()),
+        std::ffi::CString::new(dest.as_os_str().as_bytes())) else { return false };
     // Atomically publish a complete directory and fail if the target appeared while scanning.
     let result = unsafe { libc::renameat2(libc::AT_FDCWD, src.as_ptr(), libc::AT_FDCWD,
         dest.as_ptr(), libc::RENAME_NOREPLACE) };
-    if result == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+    result == 0
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn rename_new_directory(_: &Path, _: &Path) -> io::Result<()> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "atomic directory publish unavailable"))
-}
+fn rename_new_directory(_: &Path, _: &Path) -> bool { false }
 
+#[cold]
+#[inline(never)]
 fn batch(
     input: &[PathBuf],
     output: &Path,
     mut scan_shot: impl FnMut(&Path) -> ShotExport,
     mut report: impl FnMut(usize, ShotStatus),
-) -> Result<(), String> {
+) -> Result<(), &'static str> {
     if input.is_empty() || input.len() > MAX_SHOTS {
-        return Err(format!("Choose 1 to {MAX_SHOTS} PNG screenshots."));
+        return Err("Choose 1 to 99 PNG screenshots.");
     }
     let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let name = output.file_name().ok_or("Choose a new output directory.")?;
-    let parent = fs::canonicalize(parent).map_err(|_| "Choose an existing output parent directory.")?;
+    let parent = std::path::absolute(parent).map_err(|_| "Choose an existing output parent directory.")?;
+    if !parent.is_dir() {
+        return Err("Choose an existing output parent directory.");
+    }
     let output = parent.join(name);
     match fs::symlink_metadata(&output) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        _ => return Err("Output directory already exists or could not be checked.".into()),
+        _ => return Err("Output directory already exists or could not be checked."),
     }
-    let staging = StagedDir::new(&parent).map_err(|_| "Could not stage export in the output parent directory.")?;
+    let mut staging = StagedDir::new(&parent).map_err(|_| "Could not stage export in the output parent directory.")?;
     let mut failed = false;
     for (index, path) in input.iter().enumerate() {
         let shot = scan_shot(path);
@@ -387,20 +347,25 @@ fn batch(
             continue;
         };
         let bytes = encode_png(&frame).map_err(|_| "Could not encode the export. No output was published.")?;
-        let name = format!("{:02}-redacted.png", index + 1);
+        let bytes_name = numbered_file(index + 1);
+        let name = std::str::from_utf8(&bytes_name).map_err(|_| "Could not stage the export.")?;
         let mut file = File::options().write(true).create_new(true).open(staging.path().join(name))
             .map_err(|_| "Could not stage the export. No output was published.")?;
+        staging.created[index] = true;
         file.write_all(&bytes).and_then(|()| file.sync_all()).map_err(|_| "Could not stage the export. No output was published.")?;
     }
     if failed {
-        return Err("No export was published because at least one shot couldn’t be scanned.".into());
+        return Err("No export was published because at least one shot couldn't be scanned.");
     }
-    staging.publish(&output).map_err(|_| "Could not publish atomically to a new directory. No output was published.".into())
+    if staging.publish(&output) { Ok(()) }
+    else { Err("Could not publish atomically to a new directory. No output was published.") }
 }
 
 /// Explicit standalone command; no source filenames, paths, or OCR words in the report.
 #[cfg(windows)]
-pub fn cli(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
+#[cold]
+#[inline(never)]
+pub fn cli(args: impl IntoIterator<Item = OsString>) -> Result<(), &'static str> {
     const USAGE: &str = "Usage: --redact-pngs --out NEW_DIR [--presets PATH] INPUT.png ...";
     let mut input = Vec::new();
     let mut output = None;
@@ -414,10 +379,10 @@ pub fn cli(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
             let value = args.next().filter(|v| !v.is_empty()).ok_or(USAGE)?;
             let option = if arg == "--out" { &mut output } else { &mut config };
             if option.replace(PathBuf::from(value)).is_some() {
-                return Err(USAGE.into());
+                return Err(USAGE);
             }
         } else if options && arg.to_str().is_some_and(|s| s.starts_with('-')) {
-            return Err(USAGE.into());
+            return Err(USAGE);
         } else {
             input.push(PathBuf::from(arg));
         }
@@ -425,18 +390,18 @@ pub fn cli(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
     let output = output.ok_or(USAGE)?;
     let config = match config {
         Some(path) if path.is_file() => path,
-        Some(_) => return Err("Preset file could not be read.".into()),
+        Some(_) => return Err("Preset file could not be read."),
         None => crate::store::app_data().join(crate::preset_config::FILE_NAME),
     };
     let (presets, _) = crate::preset_config::load(&config).map_err(|_| "Preset file could not be loaded; check the line format.")?;
     batch(&input, &output, |path| scan_png(path, &presets, &mut || false), |index, status| {
         if let ShotStatus::NeedsReview { mask_count } = status {
-            println!("Shot {index:02}: {} ({mask_count} masks)", status.label());
+            crate::win::cli_line(&format!("Shot {index:02}: {} ({mask_count} masks)\n", status.label()), false);
         } else {
-            println!("Shot {index:02}: {}", status.label());
+            crate::win::cli_line(&format!("Shot {index:02}: {}\n", status.label()), false);
         }
     })?;
-    println!("Redacted copies exported. Visually review every image before sharing.");
+    crate::win::cli_line("Review copies exported. Visually review every image before sharing.\n", false);
     Ok(())
 }
 
@@ -529,6 +494,9 @@ mod tests {
         assert_eq!(paint_masks(&mut f, vec![[-1.0, 0.0, 3.1, 2.0]], &mut || false), Ok(1));
         assert_eq!(pixel(&f, 0, 0), OPAQUE_BLACK);
         let mut bytes = encode_png(&f).unwrap();
+        let mut bad_crc = bytes.clone();
+        *bad_crc.last_mut().unwrap() ^= 1;
+        assert!(matches!(decode_png(&bad_crc), Err(ScanFailure::InvalidImage)));
         bytes.truncate(bytes.len() - 9);
         assert!(matches!(decode_png(&bytes), Err(ScanFailure::InvalidImage)));
     }
@@ -544,6 +512,7 @@ mod tests {
         writer.write_image_data(&[4, 5, 6]).unwrap();
         writer.finish().unwrap();
         assert!(matches!(decode_png(&animated), Err(ScanFailure::InvalidImage)));
+        assert_eq!(crate::store::decode_png(&animated).unwrap().px, [3, 2, 1, 255]);
 
         let mut source = Vec::new();
         let mut encoder = png::Encoder::new(&mut source, 1, 1);
@@ -553,7 +522,7 @@ mod tests {
         writer.write_image_data(&[1, 2, 3]).unwrap();
         writer.finish().unwrap();
         let output = encode_png(&decode_png(&source).unwrap()).unwrap();
-        let reader = png::Decoder::new(Cursor::new(&output)).read_info().unwrap();
+        let reader = png::Decoder::new(std::io::Cursor::new(&output)).read_info().unwrap();
         assert!(reader.info().uncompressed_latin1_text.is_empty());
         assert_eq!(decode_png(&output).unwrap().px, [3, 2, 1, 255]);
     }

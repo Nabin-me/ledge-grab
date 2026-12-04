@@ -117,6 +117,7 @@ pub fn spans(line: &str) -> Vec<Range<usize>> {
 }
 
 /// One classifier for naming, indexing, overlay suggestions and batch output.
+#[inline(never)]
 pub fn sensitive_words(words: &[Word], presets: &Presets) -> Vec<bool> {
     let mut hidden = vec![false; words.len()];
     let mut offset = 0;
@@ -240,6 +241,7 @@ fn wrapped_value(label: Label, line: &[Word]) -> usize {
 }
 
 /// Rectangles (x, y, w, h), coalesced within each line only.
+#[inline(never)]
 pub fn find_with_presets(words: &[Word], presets: &Presets) -> Vec<[f32; 4]> {
     let marks = sensitive_words(words, presets);
     let mut out: Vec<[f32; 4]> = Vec::new();

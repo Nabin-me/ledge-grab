@@ -39,6 +39,8 @@ impl std::error::Error for ParseError {}
 impl Presets {
     /// UTF-8 text: one name:, phrase:, domain:, or email: per line.
     /// Blank lines and lines starting with # are ignored.
+    #[cold]
+    #[inline(never)]
     pub fn parse(input: &str) -> Result<Self, ParseError> {
         if input.len() > MAX_BYTES {
             return Err(ParseError { line: 0, note: "The redaction rules file is larger than 32 KiB." });
@@ -146,6 +148,7 @@ struct Normalized {
 }
 
 impl Normalized {
+    #[inline(never)]
     fn new(original: &str) -> Self {
         let mut out = Self { text: String::new(), source: Vec::new() };
         let mut previous = None;
@@ -238,6 +241,17 @@ mod tests {
         let p = Presets::parse("\u{feff}# Work\nNAME: Anaïs O’Neil\nphrase: Project-Sea Glass\nphrase: Straße\nname: A&B Co.\n").unwrap();
         assert_eq!(matches(&p, "Via ANAÏS O ' NEIL, Project - Sea   Glass and STRASSE. A & B Co. signed."), ["ANAÏS O ' NEIL", "Project - Sea   Glass", "STRASSE", "A & B Co."]);
         assert!(matches(&p, "Xanaïs O’Neill and Project-Sea Glasses").is_empty());
+    }
+
+    #[test]
+    fn unicode_case_keeps_original_byte_offsets_and_full_char_boundaries() {
+        let p = Presets::parse("name: Алина Петрова\nname: 𐐀𐐁 Lead\nname: İpek\nphrase: Straße").unwrap();
+        let line = "Hi АЛИНА   ПЕТРОВА, 𐐨𐐩 LEAD, İPEK and STRASSE.";
+        assert_eq!(matches(&p, line), ["АЛИНА   ПЕТРОВА", "𐐨𐐩 LEAD", "İPEK", "STRASSE"]);
+
+        let short = Presets::parse("name: i\nname: s").unwrap();
+        assert!(matches(&short, "İ ß").is_empty());
+        assert!(matches(&p, "xАЛИНА ПЕТРОВА and İPEKx").is_empty());
     }
 
     #[test]

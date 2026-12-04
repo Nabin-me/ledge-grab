@@ -101,15 +101,15 @@ pub struct Store {
     pub filter: Filter,
     #[cfg(windows)]
     search_hits: std::cell::RefCell<Option<std::collections::HashSet<i64>>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub search_enabled: bool,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub presets: Option<std::sync::Arc<crate::redaction_presets::Presets>>,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub presets_path: PathBuf,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub preset_error: Option<String>,
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     redaction_policy: Option<String>,
     next_file: Cell<u64>,
     /// Shots indexed before their file is written. Never dropped as missing.
@@ -196,6 +196,16 @@ fn dated_location(root: &Path, app: &str, [year, month, day]: [u16; 3], [hour, m
     (dir, format!("{date} {hour:02}.{min:02}.{sec:02}.{ms:03}"))
 }
 
+#[cfg(any(windows, test))]
+#[cold]
+#[inline(never)]
+fn setup_ocr_index(db: &Connection, policy: &str) -> rusqlite::Result<bool> {
+    crate::search::init(db)?;
+    let enabled = crate::search::enabled(db)?;
+    crate::search::apply_redaction_policy(db, policy)?;
+    Ok(enabled)
+}
+
 impl Store {
     pub fn open() -> rusqlite::Result<Store> {
         // LEDGE_GRAB_DIR keeps test runs away from the real history.
@@ -223,19 +233,16 @@ impl Store {
         for c in ["app TEXT NOT NULL DEFAULT ''", "preview TEXT NOT NULL DEFAULT ''", "body TEXT", "secs INTEGER NOT NULL DEFAULT 0", "hidden INTEGER NOT NULL DEFAULT 0"] {
             let _ = db.execute(&format!("ALTER TABLE items ADD COLUMN {c}"), []);
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, test))]
         let presets_path = data.join(crate::preset_config::FILE_NAME);
-        #[cfg(windows)]
+        #[cfg(any(windows, test))]
         let (presets, redaction_policy, preset_error) = match crate::preset_config::load(&presets_path) {
             Ok((p, policy)) => (Some(std::sync::Arc::new(p)), Some(policy), None),
             Err(err) => (None, None, Some(err)),
         };
-        #[cfg(windows)]
+        #[cfg(any(windows, test))]
         let search_enabled = redaction_policy.as_deref().is_some_and(|policy| {
-            crate::search::init(&db)
-                .and_then(|()| crate::search::apply_redaction_policy(&db, policy))
-                .and_then(|()| crate::search::enabled(&db))
-                .unwrap_or_else(|_| {
+            setup_ocr_index(&db, policy).unwrap_or_else(|_| {
                     crate::note("Could not open the OCR search index");
                     false
                 })
@@ -260,15 +267,15 @@ impl Store {
             filter: Filter::All,
             #[cfg(windows)]
             search_hits: Default::default(),
-            #[cfg(windows)]
+            #[cfg(any(windows, test))]
             search_enabled,
-            #[cfg(windows)]
+            #[cfg(any(windows, test))]
             presets,
-            #[cfg(windows)]
+            #[cfg(any(windows, test))]
             presets_path,
-            #[cfg(windows)]
+            #[cfg(any(windows, test))]
             preset_error,
-            #[cfg(windows)]
+            #[cfg(any(windows, test))]
             redaction_policy,
             next_file: Cell::new(0),
             unsaved: Default::default(),
@@ -424,6 +431,29 @@ impl Store {
         *self.search_hits.borrow_mut() = None;
     }
 
+    /// Apply settings as one unit. Invalid input or a failed DB commit leaves
+    /// the last good matcher and its FTS contents in place.
+    #[cfg(any(windows, test))]
+    #[cold]
+    #[inline(never)]
+    pub fn reload_ocr_policy(&mut self) -> Result<bool, ()> {
+        let (presets, policy) = crate::preset_config::load(&self.presets_path)
+            .map_err(|error| self.preset_error = Some(error))?;
+        if self.redaction_policy.as_deref() == Some(policy.as_str()) {
+            self.preset_error = None;
+            return Ok(false);
+        }
+        let enabled = setup_ocr_index(&self.db, &policy)
+            .map_err(|_| self.preset_error = Some("Could not update OCR index".into()))?;
+        self.redaction_policy = Some(policy);
+        self.presets = Some(std::sync::Arc::new(presets));
+        self.preset_error = None;
+        self.search_enabled = enabled;
+        #[cfg(windows)]
+        self.clear_search();
+        Ok(true)
+    }
+
     #[cfg(windows)]
     pub fn configure_search(&mut self, enabled: bool) -> rusqlite::Result<()> {
         // Permit retry after an initialization failure, without blocking capture.
@@ -431,8 +461,7 @@ impl Store {
             let Some(policy) = self.redaction_policy.as_deref() else {
                 return Err(rusqlite::Error::InvalidQuery);
             };
-            crate::search::init(&self.db)?;
-            crate::search::apply_redaction_policy(&self.db, policy)?;
+            setup_ocr_index(&self.db, policy)?;
         }
         crate::search::set_enabled(&mut self.db, enabled)?;
         self.search_enabled = enabled;
@@ -644,6 +673,7 @@ pub fn title(words: &[crate::ocr::Word]) -> Option<String> {
 }
 
 #[cfg(any(windows, test))]
+#[inline(never)]
 pub fn title_with_presets(
     words: &[crate::ocr::Word],
     presets: &crate::redaction_presets::Presets,
@@ -918,6 +948,70 @@ mod tests {
     }
 
     #[test]
+    fn live_preset_reload_is_atomic_and_leaves_index_opt_out_unchanged() {
+        use crate::search;
+        let dir = std::env::temp_dir().join(format!("ledge-reload-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join(crate::preset_config::FILE_NAME);
+        std::fs::write(&ini, "name: Project Alder\n").unwrap();
+        let source = dir.join("capture.png");
+        std::fs::write(&source, b"unchanged").unwrap();
+        let mut st = Store::open_at(&dir, dir.clone()).unwrap();
+        let id = st.add(&source, Kind::Shot, &Frame::new(4, 4), "", 0).unwrap();
+        let words = [Word { text: "Orchard".into(), line: 0, r: [0.; 4] }];
+        let body = search::sanitize_with_presets(&words, st.presets.as_ref().unwrap());
+        assert!(search::put(&mut st.db, id, &body).unwrap());
+        let old = st.presets.clone().unwrap();
+        std::fs::write(&ini, "incorrect rule").unwrap();
+        assert_eq!(st.reload_ocr_policy(), Err(()));
+        assert!(st.preset_error.as_ref().is_some_and(|e| e.contains("Line 1")));
+        assert!(std::sync::Arc::ptr_eq(&old, st.presets.as_ref().unwrap()));
+        assert_eq!(search::find(&st.db, "orchard", false).unwrap(), [id]);
+        std::fs::write(&ini, "# unchanged policy\r\nname: Project Alder\r\n").unwrap();
+        assert_eq!(st.reload_ocr_policy(), Ok(false));
+        assert!(st.preset_error.is_none());
+        assert!(std::sync::Arc::ptr_eq(&old, st.presets.as_ref().unwrap()));
+        std::fs::write(&ini, "name: Orchard\n").unwrap();
+        assert_eq!(st.reload_ocr_policy(), Ok(true));
+        assert!(!std::sync::Arc::ptr_eq(&old, st.presets.as_ref().unwrap()));
+        assert!(search::find(&st.db, "orchard", false).unwrap().is_empty());
+        assert!(search::sanitize_with_presets(&words, st.presets.as_ref().unwrap()).is_empty());
+        assert_eq!(st.get(id).unwrap().path, source);
+        assert_eq!(std::fs::read(&source).unwrap(), b"unchanged");
+
+        search::set_enabled(&mut st.db, false).unwrap();
+        std::fs::write(&ini, "name: Beacon\n").unwrap();
+        assert_eq!(st.reload_ocr_policy(), Ok(true));
+        assert!(!st.search_enabled);
+        drop(st);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_policy_commit_leaves_the_last_good_matcher_and_terms() {
+        use crate::search;
+        let dir = std::env::temp_dir().join(format!("ledge-reload-fail-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = Store::open_at(&dir, dir.clone()).unwrap();
+        let old = st.presets.clone().unwrap();
+        let source = dir.join("capture.png");
+        std::fs::write(&source, b"capture").unwrap();
+        let id = st.add(&source, Kind::Shot, &Frame::new(4, 4), "", 0).unwrap();
+        let words = [Word { text: "Harbour".into(), line: 0, r: [0.; 4] }];
+        let body = search::sanitize_with_presets(&words, &old);
+        assert!(search::put(&mut st.db, id, &body).unwrap());
+        st.db.execute_batch("CREATE TRIGGER deny_policy BEFORE UPDATE ON kv
+            WHEN old.k='ocr_redaction_policy' BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+        std::fs::write(&st.presets_path, "phrase: Harbour\n").unwrap();
+        assert_eq!(st.reload_ocr_policy(), Err(()));
+        assert!(std::sync::Arc::ptr_eq(&old, st.presets.as_ref().unwrap()));
+        assert!(st.preset_error.is_some());
+        assert_eq!(search::find(&st.db, "harbour", false).unwrap(), [id]);
+        drop(st);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn ocr_title_never_uses_a_preset_match() {
         let presets = crate::redaction_presets::Presets::parse("phrase: client board").unwrap();
         let words = [
@@ -1011,43 +1105,127 @@ fn xdg_pictures(file: &str, home: &Path) -> Option<PathBuf> {
 
 /// Opaque RGB PNG. The PDF writer reuses the compressed stream as is.
 pub fn encode_png(f: &Frame) -> Vec<u8> {
-    let mut rgb = Vec::with_capacity((f.w * f.h * 3) as usize);
+    try_encode_png(f).unwrap_or_default()
+}
+
+/// Checked shared encoder; callers must flatten transparency before calling.
+#[inline(never)]
+pub fn try_encode_png(f: &Frame) -> Option<Vec<u8>> {
+    let n = png_pixels(f.w, f.h)?;
+    if n.checked_mul(4)? != f.px.len() {
+        return None;
+    }
+    let mut rgb = Vec::new();
+    rgb.try_reserve_exact(n.checked_mul(3)?).ok()?;
     for p in f.px.chunks_exact(4) {
         rgb.extend_from_slice(&[p[2], p[1], p[0]]);
     }
     let mut out = Vec::new();
-    {
-        let mut e = png::Encoder::new(&mut out, f.w as u32, f.h as u32);
-        e.set_color(png::ColorType::Rgb);
-        e.set_depth(png::BitDepth::Eight);
-        e.set_compression(png::Compression::Fast);
-        if let Ok(mut w) = e.write_header() {
-            let _ = w.write_image_data(&rgb);
-        }
+    let mut e = png::Encoder::new(&mut out, f.w as u32, f.h as u32);
+    e.set_color(png::ColorType::Rgb);
+    e.set_depth(png::BitDepth::Eight);
+    e.set_compression(png::Compression::Fast);
+    let mut writer = e.write_header().ok()?;
+    writer.write_image_data(&rgb).ok()?;
+    writer.finish().ok()?;
+    Some(out)
+}
+
+fn png_pixels(w: i32, h: i32) -> Option<usize> {
+    if w <= 0 || h <= 0 {
+        return None;
     }
-    out
+    (w as usize).checked_mul(h as usize)
 }
 
 pub fn decode_png(b: &[u8]) -> Option<Frame> {
-    let mut d = png::Decoder::new(std::io::Cursor::new(b));
-    d.set_transformations(png::Transformations::normalize_to_color8());
-    let mut r = d.read_info().ok()?;
-    let mut buf = vec![0; r.output_buffer_size()?];
-    let i = r.next_frame(&mut buf).ok()?;
-    let mut f = Frame::new(i.width as i32, i.height as i32);
-    let n = i.color_type.samples();
-    for (d, s) in f.px.chunks_exact_mut(4).zip(buf.chunks_exact(n)) {
-        match n {
-            3 => d.copy_from_slice(&[s[2], s[1], s[0], 255]),
-            4 => {
-                // See-through pictures land on white.
-                let on = |c: u8| ((c as u32 * s[3] as u32 + 255 * (255 - s[3] as u32)) / 255) as u8;
-                d.copy_from_slice(&[on(s[2]), on(s[1]), on(s[0]), 255])
-            }
-            _ => d.copy_from_slice(&[s[0], s[0], s[0], 255]),
+    decode_png_impl(b, false)
+}
+
+const MAX_EXPORT_RGBA: usize = 128 * 1024 * 1024;
+#[cfg(any(windows, test))]
+pub const EXPORT_PNG_BYTES: usize = 128 * 1024 * 1024;
+
+/// Strict static-image decoder for export. Reject incomplete streams and APNG;
+/// use bounded decoded pixels and flattened alpha (including grayscale-alpha).
+#[cfg(any(windows, test))]
+pub fn decode_png_for_export(b: &[u8]) -> Option<Frame> {
+    if b.len() > EXPORT_PNG_BYTES {
+        return None;
+    }
+    decode_png_impl(b, true)
+}
+
+/// Share the same Cursor, PNG normalization, and channel conversion. The shelf
+/// keeps legacy first-frame/APNG behavior and has no export image-size cap.
+#[inline(never)]
+fn decode_png_impl(b: &[u8], strict_export: bool) -> Option<Frame> {
+    let mut options = png::DecodeOptions::default();
+    if strict_export {
+        // Fail on damaged inputs, including ancillary chunk CRC failures.
+        options.set_ignore_checksums(false);
+        options.set_skip_ancillary_crc_failures(false);
+        options.set_ignore_text_chunk(true);
+        options.set_ignore_iccp_chunk(true);
+    }
+    let mut decoder = png::Decoder::new_with_options(std::io::Cursor::new(b), options);
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let mut expected = (0, 0, 0);
+    if strict_export {
+        if reader.info().animation_control.is_some() {
+            return None;
+        }
+        let w = i32::try_from(reader.info().width).ok()?;
+        let h = i32::try_from(reader.info().height).ok()?;
+        expected = (w, h, png_pixels(w, h)?.checked_mul(4)?);
+        if expected.2 > MAX_EXPORT_RGBA {
+            return None;
         }
     }
-    Some(f)
+    let size = reader.output_buffer_size()?;
+    if strict_export && (size == 0 || size > expected.2) {
+        return None;
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size).ok()?;
+    buf.resize(size, 0);
+    let image = reader.next_frame(&mut buf).ok()?;
+    let w = i32::try_from(image.width).ok()?;
+    let h = i32::try_from(image.height).ok()?;
+    let pixels = png_pixels(w, h)?;
+    let n = image.color_type.samples();
+    if strict_export {
+        reader.finish().ok()?;
+        if reader.info().animation_control.is_some() || image.bit_depth != png::BitDepth::Eight
+            || image.color_type == png::ColorType::Indexed || image.buffer_size() != pixels.checked_mul(n)?
+            || (w, h, pixels.checked_mul(4)?) != expected
+        {
+            return None;
+        }
+    }
+    let mut px = Vec::new();
+    let bytes = pixels.checked_mul(4)?;
+    px.try_reserve_exact(bytes).ok()?;
+    px.resize(bytes, 0);
+    let white = |c: u8, a: u8| {
+        let a = u32::from(a);
+        ((u32::from(c) * a + 255 * (255 - a)) / 255) as u8
+    };
+    let data = if strict_export { &buf[..image.buffer_size()] } else { &buf };
+    for (out, p) in px.chunks_exact_mut(4).zip(data.chunks_exact(n)) {
+        let bgra = match p {
+            [r, g, b] => [*b, *g, *r, 255],
+            [r, g, b, a] => [white(*b, *a), white(*g, *a), white(*r, *a), 255],
+            [v, a] if strict_export => {
+                let v = white(*v, *a);
+                [v, v, v, 255]
+            }
+            _ => [p[0], p[0], p[0], 255],
+        };
+        out.copy_from_slice(&bgra);
+    }
+    Some(Frame { w, h, px })
 }
 
 /// Write through a temporary name so a half-written shot never exists.
