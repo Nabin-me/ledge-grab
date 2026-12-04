@@ -122,6 +122,22 @@ pub fn full_words(f: &Frame, mut cancelled: impl FnMut() -> bool) -> Result<Vec<
     scan(f, &mut cancelled)
 }
 
+/// WinRT activation factories are cached for the whole process by windows-rs.
+/// A worker can release its own apartment, but must not tear down the shared MTA.
+#[cfg(windows)]
+fn keep_process_mta_alive() -> Result<(), ScanError> {
+    use std::sync::OnceLock;
+    use windows::Win32::System::Com::CoIncrementMTAUsage;
+    static PROCESS_MTA: OnceLock<Result<(), ScanError>> = OnceLock::new();
+
+    *PROCESS_MTA.get_or_init(|| {
+        // The cookie is only for decrementing usage; it has no Drop. Keep
+        // this single reference until process exit, as long as cached WinRT
+        // factories may exist. Don't acquire one per shot or per worker.
+        unsafe { CoIncrementMTAUsage() }.map(|_cookie| ()).map_err(|_| ScanError::Failed)
+    })
+}
+
 #[cfg(windows)]
 fn scan(f: &Frame, cancelled: &mut dyn FnMut() -> bool) -> Result<Vec<Word>, ScanError> {
     use crate::geom::RECT;
@@ -146,6 +162,7 @@ fn scan(f: &Frame, cancelled: &mut dyn FnMut() -> bool) -> Result<Vec<Word>, Sca
         }
     }
     let _apartment = Apartment;
+    keep_process_mta_alive()?;
     let engine = OcrEngine::TryCreateFromUserProfileLanguages().map_err(|err| {
         if [Error::empty().code(), E_POINTER, E_NOTIMPL, REGDB_E_CLASSNOTREG].contains(&err.code()) {
             // A null WinRT object (e.g. no matching language pack) becomes
