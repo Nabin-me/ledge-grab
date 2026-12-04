@@ -16,8 +16,8 @@ struct Row {
 
 fn fingerprints(pixels: &[u8], width: usize) -> impl Iterator<Item = Row> + '_ {
     pixels.chunks_exact(width * 4).map(move |row| {
-        // Omit the outer margins, including a changing scrollbar. Sample
-        // alternate pixels to keep the matcher inexpensive on large panes.
+        // Sample the interior for overlap scoring and page breaks. This
+        // deliberately ignores a moving scrollbar and is not an equality test.
         let margin = (width / 16).max(1);
         let mut hash = 0xcbf29ce484222325u64;
         let mut low = 255u8;
@@ -47,19 +47,17 @@ pub fn stability(anchor: &[u8], sample: &[u8], width: usize) -> Stability {
     if width < 24 || anchor.is_empty() || anchor.len() != sample.len() || !anchor.len().is_multiple_of(stride) {
         return Stability::BroadChange;
     }
-    let margin = (width / 16).max(1);
     let mut lo_x = width;
     let mut lo_y = anchor.len() / stride;
     let (mut hi_x, mut hi_y, mut changed) = (0, 0, 0);
     // Let a small caret or status icon blink; never treat wide, tall, or
-    // separately located changes as settled. Ignore alpha, as in overlap.
+    // separately located changes as settled. Include the exported margins,
+    // but ignore the unused alpha byte, as in overlap.
     let max_pixels = (anchor.len() / 4 / 100).clamp(1, 680);
     for (y, (a, b)) in anchor.chunks_exact(stride).zip(sample.chunks_exact(stride)).enumerate() {
-        let keep = margin * 4..(width - margin) * 4;
-        if a[keep.clone()] == b[keep.clone()] { continue; }
-        for (i, (p, q)) in a[keep.clone()].chunks_exact(4).zip(b[keep].chunks_exact(4)).enumerate() {
+        if a == b { continue; }
+        for (x, (p, q)) in a.chunks_exact(4).zip(b.chunks_exact(4)).enumerate() {
             if p[..3] == q[..3] { continue; }
-            let x = margin + i;
             lo_x = lo_x.min(x);
             lo_y = lo_y.min(y);
             hi_x = hi_x.max(x);
@@ -81,7 +79,13 @@ pub fn compare(previous: &[u8], current: &[u8], width: usize, height: usize) -> 
     let a: Vec<_> = fingerprints(previous, width).collect();
     let b: Vec<_> = fingerprints(current, width).collect();
     if a.iter().zip(&b).all(|(x, y)| x.hash == y.hash) {
-        return Step::Still;
+        // Both the margins and alternate center pixels are exported. If they
+        // changed without evidence of movement in the sampled center, do not
+        // count a steady wheel step or guess a seam from repeating content.
+        return match stability(previous, current, width) {
+            Stability::Identical => Step::Still,
+            _ => Step::Uncertain,
+        };
     }
     let min_overlap = (height / 3).max(48);
     let mut best = None;
@@ -183,16 +187,49 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_ignores_moving_scrollbar_and_unrelated_frames_stop() {
+    fn exported_margin_changes_are_not_still() {
+        let (w, h) = (96, 150);
+        let first = passage(w, h);
+        for x in [0, w - 1] {
+            let mut changed = first.clone();
+            let at = (60 * w + x) * 4;
+            changed[at] ^= 1;
+            assert_eq!(stability(&first, &changed, w), Stability::LocalChange);
+            assert_eq!(compare(&first, &changed, w, h), Step::Uncertain);
+            for row in changed.chunks_exact_mut(w * 4) {
+                row[x * 4] ^= 0xff;
+            }
+            assert_eq!(stability(&first, &changed, w), Stability::BroadChange);
+            assert_eq!(compare(&first, &changed, w, h), Step::Uncertain);
+        }
+    }
+
+    #[test]
+    fn unsampled_center_pixel_changes_but_not_alpha_are_significant() {
+        let (w, h) = (96, 150);
+        let first = passage(w, h);
+        let mut changed = first.clone();
+        for pixel in changed.chunks_exact_mut(4) {
+            pixel[3] = 0;
+        }
+        assert_eq!(stability(&first, &changed, w), Stability::Identical);
+        assert_eq!(compare(&first, &changed, w, h), Step::Still);
+        let unsampled_x = w / 16 + 1;
+        changed[(20 * w + unsampled_x) * 4] ^= 1;
+        assert_eq!(stability(&first, &changed, w), Stability::LocalChange);
+        assert_eq!(compare(&first, &changed, w, h), Step::Uncertain);
+    }
+
+    #[test]
+    fn forward_overlap_can_be_found_with_moving_scrollbar() {
         let (w, h) = (96, 150);
         let all = passage(w, 510);
         let first = &all[..w * h * 4];
-        let mut scrollbar = first.to_vec();
-        for row in scrollbar.chunks_exact_mut(w * 4) {
+        let mut next = all[w * 31 * 4..w * (h + 31) * 4].to_vec();
+        for row in next.chunks_exact_mut(w * 4) {
             row[w * 4 - 8..].fill(0);
         }
-        assert_eq!(stability(first, &scrollbar, w), Stability::Identical);
-        assert_eq!(compare(first, &scrollbar, w, h), Step::Still);
+        assert_eq!(compare(first, &next, w, h), Step::Forward(31));
         assert_eq!(compare(first, &all[w * 190 * 4..w * 340 * 4], w, h), Step::Uncertain);
     }
 
