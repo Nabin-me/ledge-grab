@@ -5,6 +5,7 @@
 //! the GNOME one. The platform module is re-exported at the crate root, so
 //! `crate::capture`, `crate::App` and friends resolve to the current platform.
 mod anim;
+pub mod evidence_pack;
 mod frame;
 mod geom;
 mod ocr;

@@ -50,6 +50,17 @@ impl PaneError {
 }
 
 impl End {
+    /// Wheel input settling is not proof of the top or bottom of the document.
+    pub fn evidence_coverage(self) -> crate::evidence_pack::Coverage {
+        use crate::evidence_pack::Coverage;
+        match self {
+            Self::NoMoreMovement | Self::NoMovementFromStart => Coverage::ScrollUncertain,
+            Self::UserStopped | Self::TargetChanged | Self::NotForeground | Self::PaneCovered
+            | Self::MouseMoved | Self::UnstableFrame | Self::NoSafeOverlap | Self::CaptureFailed
+            | Self::Limit => Coverage::ScrollPartial,
+        }
+    }
+
     pub fn start_details(self) -> (&'static str, &'static str) {
         match self {
             Self::NotForeground => ("Target window not active", "Click the target window, then try Scroll to PDF again."),
@@ -285,4 +296,21 @@ pub fn run(r: RECT, hwnd: isize, stop: &AtomicBool) -> Result<Captured, End> {
     // Where and why it ended; no pixels or text.
     crate::note(&format!("Scroll PDF ended: wheel={steps} reason={end:?} rows={}", stitched.h));
     Ok(Captured { frame: stitched, end })
+}
+
+#[cfg(test)]
+mod evidence_tests {
+    use super::End;
+    use crate::evidence_pack::Coverage;
+
+    #[test]
+    fn wheel_stop_is_uncertain_and_interrupted_capture_is_partial() {
+        for end in [End::NoMoreMovement, End::NoMovementFromStart] {
+            assert_eq!(end.evidence_coverage(), Coverage::ScrollUncertain);
+        }
+        for end in [End::UserStopped, End::TargetChanged, End::NotForeground, End::PaneCovered,
+            End::MouseMoved, End::UnstableFrame, End::NoSafeOverlap, End::CaptureFailed, End::Limit] {
+            assert_eq!(end.evidence_coverage(), Coverage::ScrollPartial);
+        }
+    }
 }

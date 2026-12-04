@@ -28,7 +28,7 @@ pub mod scroll_pdf;
 #[path = "../updater.rs"]
 pub mod updater;
 
-use crate::{note, ocr, paste_queue, pdf, save_should_fail, scroll_pdf_preview, store, testing};
+use crate::{evidence_pack as evidence, note, ocr, paste_queue, pdf, save_should_fail, scroll_pdf_preview, store, testing};
 use capture::{Frame, cursor, grab, monitors};
 use float::Float;
 use gfx::Gfx;
@@ -264,6 +264,64 @@ impl FrameTrace {
     }
 }
 
+/// Compatibility shim for today's plain PNG merge. Metadata-aware output
+/// belongs in the new encoder, not a flag that the old one silently ignores.
+struct QuickPdf;
+
+impl evidence::Encoder<PathBuf> for QuickPdf {
+    type Output = Vec<u8>;
+    type Error = ();
+
+    fn encode<'a>(
+        &mut self,
+        pages: impl ExactSizeIterator<Item = evidence::ExportPage<'a, PathBuf>>,
+    ) -> Result<Vec<u8>, ()> where PathBuf: 'a {
+        let files: Vec<_> = pages.map(|p| {
+            (p.footer == evidence::Footer::default()
+                && p.coverage == evidence::Coverage::Still
+                && p.redaction == evidence::Redaction::Unredacted)
+                .then(|| p.source.clone())
+        }).collect::<Option<_>>().ok_or(())?;
+        pdf::merge(&files).ok_or(())
+    }
+}
+
+#[cfg(test)]
+mod quick_pdf_tests {
+    use super::*;
+
+    #[test]
+    fn quick_pdf_preserves_page_order_and_refuses_footer_options() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("ledge-quick-pdf-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let result = (|| -> std::io::Result<_> {
+            let mut pages = Vec::new();
+            for w in [40, 100] {
+                let path = dir.join(format!("{w}.png"));
+                std::fs::write(&path, store::encode_png(&Frame::new(w, 20)))?;
+                pages.push(evidence::Page::new(path, evidence::Metadata {
+                    captured_at_ms: Some(1_700_000_000_000),
+                    ..Default::default()
+                }, evidence::Coverage::Still));
+            }
+            Ok(evidence::Plan::new(pages))
+        })();
+        let mut plan = match result {
+            Ok(plan) => plan,
+            Err(e) => { let _ = std::fs::remove_dir_all(dir); return Err(e); }
+        };
+        assert!(plan.move_page(1, evidence::Move::Up));
+        let pdf = plan.encode(&mut QuickPdf);
+        plan.footers.capture_time = true;
+        let with_footer = plan.encode(&mut QuickPdf);
+        std::fs::remove_dir_all(dir)?;
+        let pdf = String::from_utf8_lossy(pdf.as_ref().expect("plain ordered PDF"));
+        assert!(pdf.find("[0 0 75 15]").unwrap() < pdf.find("[0 0 30 15]").unwrap());
+        assert_eq!(with_footer, Err(evidence::ExportError::Encoder(())));
+        Ok(())
+    }
+}
+
 impl App {
     /// Put items on the clipboard: a picture for one shot, files otherwise.
     /// `Busy` means the clipboard is unchanged; `Cleared` means it is now empty.
@@ -402,11 +460,21 @@ impl App {
     }
 
     pub fn merge(&mut self, ids: &[i64]) -> Option<i64> {
-        let items: Vec<_> = ids.iter().filter_map(|i| self.store.get(*i)).collect();
-        let files: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
+        // The existing quick-PDF action is still a no-footer shortcut. Build
+        // the same ordered review plan a future interactive editor can adjust.
+        let items: Vec<_> = ids.iter().map(|id| self.store.get(*id).filter(|i| i.kind == Kind::Shot))
+            .collect::<Option<_>>()?;
         let first_app = items.first()?.export_app();
         let app = if items.iter().all(|i| i.export_app() == first_app) { first_app } else { "Mixed apps" }.to_owned();
-        let bytes = pdf::merge(&files)?;
+        let plan = evidence::Plan::new(items.iter().map(|i| {
+            let app = i.export_app();
+            evidence::Page::new(i.path.clone(), evidence::Metadata {
+                captured_at_ms: (i.created > 0).then_some(i.created),
+                app_name: (!app.trim().is_empty()).then(|| app.to_owned()),
+                window_title: None, // the shelf does not store a trusted title
+            }, evidence::Coverage::Still)
+        }).collect());
+        let bytes = plan.encode(&mut QuickPdf).ok()?;
         let thumb = self.store.thumb(*ids.first()?)?;
         let path = self.store.new_path("pdf", &app).ok()?;
         store::write_file(&path, &bytes).ok()?;
@@ -731,7 +799,7 @@ impl App {
                     note(&format!("Scroll PDF write failed: {:?}", e.kind()));
                     ("Could not write the PDF", "Check free space and save-folder permissions.")
                 })?;
-                note(&format!("Scroll PDF saved {pages} pages: {end:?}"));
+                note(&format!("Scroll PDF saved {pages} pages: {end:?} ({:?})", end.evidence_coverage()));
                 Ok((output, thumb, app, end))
             })();
             post(main, Work::ScrollPdf(result));
