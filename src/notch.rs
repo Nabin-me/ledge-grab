@@ -109,6 +109,7 @@ pub enum Btn {
     Search,
     IndexToggle,
     IndexExisting,
+    PresetRules,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -968,6 +969,7 @@ impl Notch {
                 }
                 let fy = h - PAD - 32.0;
                 b(&mut v, Btn::Close, R::new(PAD, fy, 36.0, 32.0));
+                b(&mut v, Btn::PresetRules, R::new(PAD + 43.0, fy, 120.0, 32.0));
                 b(&mut v, Btn::Quit, R::new(right - 68.0, fy, 68.0, 32.0));
             }
             View::Rec => b(&mut v, Btn::StopRec, R::new(0.0, 0.0, w, h)),
@@ -1447,7 +1449,7 @@ impl Notch {
                     let x = PAD + 6.0;
                     let label = "Offline OCR index";
                     c.text(label, R::new(x, r.y - 2.0, 155.0, 18.0), 13.0, INK, 1.0, Align::Left);
-                    let status = app.ocr_status();
+                    let status = app.store.preset_error.clone().unwrap_or_else(|| app.ocr_status());
                     if !status.is_empty() || app.store.search_enabled {
                         let status = if status.is_empty() { "Switch off to clear".into() } else { status };
                         let limit = if app.store.search_enabled { 150.0 } else { 250.0 };
@@ -1463,8 +1465,9 @@ impl Notch {
                     c.circle(if on { t.x + 33.0 } else { t.x + 13.0 }, t.cy(), 9.5, if on { BLACK } else { DIM }, 1.0);
                 }
                 round(Btn::Close, glyph::BACK, INK);
-                if let Some(r) = at(Btn::Close) {
-                    c.text("Ctrl+O: folder   ·   Ctrl+H: hidden", R::new(r.x + 42.0, r.y, 244.0, r.h), 11.0, DIM, 1.0, Align::Left);
+                pill(Btn::PresetRules, "Redaction rules", INK);
+                if let Some(r) = at(Btn::PresetRules) {
+                    c.text("Restart to apply", R::new(r.x + r.w + 8.0, r.y, 112.0, r.h), 11.0, DIM, 1.0, Align::Left);
                 }
                 pill(Btn::Quit, "Quit", if hover(Btn::Quit) { RED } else { DIM });
             }
@@ -2165,6 +2168,14 @@ impl Notch {
             Btn::IndexExisting => {
                 app.start_ocr_backfill();
                 self.repaint();
+            }
+            Btn::PresetRules => {
+                let path = &app.store.presets_path;
+                if crate::preset_config::edit_file(path).is_ok() {
+                    crate::clip::open_file(path);
+                } else {
+                    self.notice(&app.g, &app.store, "Couldn't open redaction rules", "Check the app's local data folder.");
+                }
             }
             Btn::OpenFolder => {
                 let folder = &app.store.settings.folder;

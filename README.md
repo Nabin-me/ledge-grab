@@ -67,7 +67,7 @@ Verify downloads anytime against `SHA256SUMS.txt` (and `SHA256SUMS-linux.txt`) a
 
 Blur before you shoot. Drag over anything, or click a word and it is gone. **The pixels are destroyed, not covered.**
 
-Press `B` and Ledge Grab automatically outlines emails, card numbers, phone numbers, and API keys using Windows' built-in offline OCR. Press `B` again to wipe them all. `E` is a smart eraser that seamlessly fills in the background as if nothing was ever there.
+Press `B` and Ledge Grab outlines suspected emails, card numbers, phone numbers, and API keys with offline Windows OCR. Press `B` again to apply the masks it found. Add client terms, domains and project phrases in **Settings → Redaction rules**. For reviewable export-only PNG copies, see [local rules and batch redaction](docs/redaction-presets.md). `E` is a smart eraser that fills from the surrounding background.
 
 <p align="center">
   <img src="docs/secrets.png" alt="An email, a card number, an API key and a phone number outlined, the rest left alone" width="70%">

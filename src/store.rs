@@ -103,6 +103,14 @@ pub struct Store {
     search_hits: std::cell::RefCell<Option<std::collections::HashSet<i64>>>,
     #[cfg(windows)]
     pub search_enabled: bool,
+    #[cfg(windows)]
+    pub presets: Option<std::sync::Arc<crate::redaction_presets::Presets>>,
+    #[cfg(windows)]
+    pub presets_path: PathBuf,
+    #[cfg(windows)]
+    pub preset_error: Option<String>,
+    #[cfg(windows)]
+    redaction_policy: Option<String>,
     next_file: Cell<u64>,
     /// Shots indexed before their file is written. Never dropped as missing.
     unsaved: std::collections::HashSet<i64>,
@@ -216,12 +224,22 @@ impl Store {
             let _ = db.execute(&format!("ALTER TABLE items ADD COLUMN {c}"), []);
         }
         #[cfg(windows)]
-        let search_enabled = crate::search::init(&db)
-            .and_then(|()| crate::search::enabled(&db))
-            .unwrap_or_else(|_| {
-                crate::note("Could not open the OCR search index");
-                false
-            });
+        let presets_path = data.join(crate::preset_config::FILE_NAME);
+        #[cfg(windows)]
+        let (presets, redaction_policy, preset_error) = match crate::preset_config::load(&presets_path) {
+            Ok((p, policy)) => (Some(std::sync::Arc::new(p)), Some(policy), None),
+            Err(err) => (None, None, Some(err)),
+        };
+        #[cfg(windows)]
+        let search_enabled = redaction_policy.as_deref().is_some_and(|policy| {
+            crate::search::init(&db)
+                .and_then(|()| crate::search::apply_redaction_policy(&db, policy))
+                .and_then(|()| crate::search::enabled(&db))
+                .unwrap_or_else(|_| {
+                    crate::note("Could not open the OCR search index");
+                    false
+                })
+        });
         use crate::vk::*;
         let mut s = Store {
             db,
@@ -244,6 +262,14 @@ impl Store {
             search_hits: Default::default(),
             #[cfg(windows)]
             search_enabled,
+            #[cfg(windows)]
+            presets,
+            #[cfg(windows)]
+            presets_path,
+            #[cfg(windows)]
+            preset_error,
+            #[cfg(windows)]
+            redaction_policy,
             next_file: Cell::new(0),
             unsaved: Default::default(),
         };
@@ -402,7 +428,11 @@ impl Store {
     pub fn configure_search(&mut self, enabled: bool) -> rusqlite::Result<()> {
         // Permit retry after an initialization failure, without blocking capture.
         if enabled {
+            let Some(policy) = self.redaction_policy.as_deref() else {
+                return Err(rusqlite::Error::InvalidQuery);
+            };
             crate::search::init(&self.db)?;
+            crate::search::apply_redaction_policy(&self.db, policy)?;
         }
         crate::search::set_enabled(&mut self.db, enabled)?;
         self.search_enabled = enabled;
@@ -608,12 +638,31 @@ impl Store {
 }
 
 /// A file name out of what a picture says: its biggest line of text.
+#[cfg(test)]
 pub fn title(words: &[crate::ocr::Word]) -> Option<String> {
+    title_with_presets(words, &crate::redaction_presets::Presets::default(), None)
+}
+
+#[cfg(any(windows, test))]
+pub fn title_with_presets(
+    words: &[crate::ocr::Word],
+    presets: &crate::redaction_presets::Presets,
+    bounds: Option<(f32, f32)>,
+) -> Option<String> {
+    let hidden = crate::secrets::sensitive_words(words, presets);
+    let mut offset = 0;
     let mut best: Option<(f32, String)> = None;
     for line in words.chunk_by(|a, b| a.line == b.line) {
+        let sensitive = hidden[offset..offset + line.len()].contains(&true);
+        offset += line.len();
+        if sensitive || bounds.is_some_and(|(width, height)| line.iter().any(|w| {
+            w.r[0] + w.r[2] > width || w.r[1] + w.r[3] > height
+        })) {
+            continue;
+        }
         let text = line.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
         let letters = text.chars().filter(|c| c.is_alphabetic()).count();
-        if letters < 4 || letters * 2 < text.chars().count() || !crate::secrets::spans(&text).is_empty() {
+        if letters < 4 || letters * 2 < text.chars().count() {
             continue;
         }
         let size = line.iter().map(|w| w.r[3]).fold(0.0, f32::max);
@@ -866,6 +915,17 @@ mod tests {
         assert_eq!(store.shelf(), vec![vec![id]]);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ocr_title_never_uses_a_preset_match() {
+        let presets = crate::redaction_presets::Presets::parse("phrase: client board").unwrap();
+        let words = [
+            Word { text: "CLIENT".into(), r: [0., 0., 110., 30.], line: 0 },
+            Word { text: "Board".into(), r: [120., 0., 80., 30.], line: 0 },
+            Word { text: "Story outline".into(), r: [0., 40., 130., 16.], line: 1 },
+        ];
+        assert_eq!(title_with_presets(&words, &presets, None).as_deref(), Some("Story outline"));
     }
 
     #[test]

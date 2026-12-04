@@ -773,7 +773,7 @@ impl App {
             }
             m => {
                 let m = if m == Mode::Last { Mode::Region } else { m };
-                match Overlay::open(&self.g, self.inst, m) {
+                match Overlay::open(&self.g, self.inst, m, self.store.presets.clone()) {
                     Ok(o) => {
                         note(&format!("overlay_ms {:.1}", o.opened_ms));
                         self.overlay = Some(o);
@@ -1629,6 +1629,16 @@ fn composition_failed(err: windows::core::Error) -> ! {
         preview_launch_error("DirectComposition could not draw the preview", &err.to_string());
     }
     restart()
+}
+
+pub(crate) fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    unsafe {
+        let _ = AttachConsole(u32::MAX);
+    }
 }
 
 pub fn run() {

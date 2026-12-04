@@ -12,6 +12,11 @@ mod paste_queue;
 mod pdf;
 mod pointer_timing;
 mod redact;
+mod redaction_presets;
+#[cfg(any(windows, test))]
+mod preset_config;
+#[cfg(any(windows, test))]
+mod export_redaction;
 mod scroll_pdf_core;
 mod secrets;
 #[cfg(any(windows, test))]
@@ -62,6 +67,20 @@ pub fn note(s: &str) {
 }
 
 fn main() {
+    #[cfg(windows)]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().is_some_and(|a| a == "--redact-pngs") {
+            // The executable normally uses the Windows GUI subsystem. Attach to
+            // the invoking terminal for CLI status, without creating a window.
+            win::attach_parent_console();
+            if let Err(err) = export_redaction::cli(args) {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
     #[cfg(windows)]
     win::run();
     #[cfg(not(windows))]

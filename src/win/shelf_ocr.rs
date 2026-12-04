@@ -108,7 +108,8 @@ impl App {
         }
         while let Some(Job { id, named, backfill, index_generation }) = self.shelf_ocr.pending.pop_front() {
             let index = index_generation.is_some() && index_generation == self.ocr_epoch();
-            let Some(path) = self.store.get(id).map(|i| i.path.clone()) else {
+            let Some((path, presets)) = self.store.get(id).zip(self.store.presets.as_ref())
+                .map(|(i, p)| (i.path.clone(), p.clone())) else {
                 if backfill && let Some(b) = &mut self.shelf_ocr.batch {
                     b.pending -= 1;
                 }
@@ -127,8 +128,11 @@ impl App {
                 let body = (|| {
                     let f = read_shot(&path).ok_or(ocr::ScanError::Failed)?;
                     let name_from_top = || {
-                        let top = f.crop(RECT { left: 0, top: 0, right: f.w.min(4000), bottom: f.h.min(1600) });
-                        ocr::words(&top).ok().and_then(|w| store::title(&w))
+                        // Include a little context below the naming region so a
+                        // split label/value at the boundary is classified together.
+                        let top = f.crop(RECT { left: 0, top: 0, right: f.w.min(4000), bottom: f.h.min(1760) });
+                        let words = ocr::words(&top).ok()?;
+                        store::title_with_presets(&words, &presets, Some((4000.0, 1600.0)))
                     };
                     if index {
                         let words = match ocr::full_words(&f, || epoch.load(Relaxed) != generation) {
@@ -144,14 +148,9 @@ impl App {
                             Err(err) => return Err(err),
                         };
                         if named {
-                            // Keep the familiar filename policy; index uses the entire shot.
-                            let head = words.chunk_by(|a, b| a.line == b.line)
-                                .filter(|line| line.iter().all(|w| w.r[0] + w.r[2] <= 4000.0
-                                    && w.r[1] + w.r[3] <= 1600.0))
-                                .flatten().cloned().collect::<Vec<_>>();
-                            title = store::title(&head);
+                            title = store::title_with_presets(&words, &presets, Some((4000.0, 1600.0)));
                         }
-                        Ok(Some(crate::search::sanitize(&words)))
+                        Ok(Some(search::sanitize_with_presets(&words, &presets)))
                     } else {
                         title = name_from_top();
                         Ok(None)

@@ -1,5 +1,5 @@
 //! Local, disposable OCR shelf index. Only this module can produce indexable text.
-use crate::{ocr::Word, secrets};
+use crate::{ocr::Word, redaction_presets::Presets, secrets};
 use rusqlite::{Connection, params};
 
 const ENABLED_SQL: &str = "coalesce((SELECT v FROM kv WHERE k='ocr_search_enabled'), '1') = '1'";
@@ -13,46 +13,23 @@ impl SanitizedText {
 
 /// Store terms, not transcripts or bounding boxes. If a detected span touches
 /// a word, drop the entire word instead of leaving a fragment of a credential.
+#[cfg(test)]
 pub fn sanitize(words: &[Word]) -> SanitizedText {
-    let mut body = String::new();
-    let mut line = String::new();
-    let mut words_with_text = Vec::new();
-    for group in words.chunk_by(|a, b| a.line == b.line) {
-        line.clear();
-        words_with_text.clear();
-        for w in group.iter().filter(|w| !w.text.is_empty()) {
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            words_with_text.push((w, line.len()));
-            line.push_str(&w.text);
-        }
-        let spans = secrets::spans(&line);
-        let mut spans = spans.iter().peekable();
-        // OCR may split one token into several words. Treat visually touching
-        // pieces as one unit, consistent with what the redaction overlay hides.
-        for segment in words_with_text.chunk_by(|a, b| touching(a.0, b.0)) {
-            let (_, start) = segment[0];
-            let (last, offset) = segment[segment.len() - 1];
-            let end = offset + last.text.len();
-            while spans.peek().is_some_and(|s| s.end <= start) {
-                spans.next();
-            }
-            if spans.peek().is_none_or(|s| s.start >= end) {
-                if !body.is_empty() {
-                    body.push(' ');
-                }
-                body.push_str(&line[start..end]);
-            }
-        }
-    }
-    SanitizedText(body)
+    sanitize_with_presets(words, &Presets::default())
 }
 
-fn touching(a: &Word, b: &Word) -> bool {
-    let (a, b) = (a.r, b.r);
-    let gap = (a[0] - (b[0] + b[2])).max(b[0] - (a[0] + a[2]));
-    a[2] > 0.0 && b[2] > 0.0 && gap < 0.2 * a[3].max(b[3])
+pub fn sanitize_with_presets(words: &[Word], presets: &Presets) -> SanitizedText {
+    let hidden = secrets::sensitive_words(words, presets);
+    let mut terms = String::new();
+    for (word, hide) in words.iter().zip(hidden) {
+        if !hide && !word.text.is_empty() {
+            if !terms.is_empty() {
+                terms.push(' ');
+            }
+            terms.push_str(&word.text);
+        }
+    }
+    SanitizedText(terms)
 }
 
 /// Run after the shelf's normal schema is ready, before any deletion.
@@ -65,6 +42,27 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
          CREATE TRIGGER IF NOT EXISTS shelf_ocr_delete AFTER DELETE ON items
          BEGIN DELETE FROM shelf_ocr WHERE rowid=OLD.id; END;",
     )
+}
+
+/// Search data is derived and may have been screened by an obsolete policy.
+#[cfg(any(windows, test))]
+pub fn apply_redaction_policy(db: &Connection, policy: &str) -> rusqlite::Result<()> {
+    use rusqlite::OptionalExtension;
+    let previous: Option<String> = db.query_row(
+        "SELECT v FROM kv WHERE k='ocr_redaction_policy'", [], |r| r.get(0),
+    ).optional()?;
+    if previous.as_deref() == Some(policy) {
+        return Ok(());
+    }
+    let tx = db.unchecked_transaction()?;
+    tx.execute("INSERT INTO shelf_ocr(shelf_ocr) VALUES('delete-all')", [])?;
+    tx.execute(
+        "INSERT INTO kv(k,v) VALUES('ocr_redaction_policy',?1)
+         ON CONFLICT(k) DO UPDATE SET v=excluded.v", [policy],
+    )?;
+    tx.commit()?;
+    let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    Ok(())
 }
 
 pub fn enabled(db: &Connection) -> rusqlite::Result<bool> {
@@ -231,6 +229,43 @@ mod tests {
             ("xyz", 166., 18.), ("invoice", 196., 42.),
         ].map(|(text, x, w)| Word {text: text.into(), r: [x, 0., w, 12.], line: 0});
         assert_eq!(sanitize(&words).0, "Demo invoice");
+    }
+
+    #[test]
+    fn custom_domain_and_phrase_are_excluded_from_the_index() {
+        let mut db = fixture();
+        let presets = Presets::parse("domain: northlight.example\nphrase: Project Lantern").unwrap();
+        let words = ["Outline", "PROJECT", "LANTERN", "portal", ".", "northlight", ".", "example"]
+            .into_iter().map(|text| Word { text: text.into(), line: 0, r: [0.; 4] }).collect::<Vec<_>>();
+        let sanitized = sanitize_with_presets(&words, &presets);
+        assert!(put(&mut db, 11, &sanitized).unwrap());
+        assert_eq!(find(&db, "outline", false).unwrap(), [11]);
+        for term in ["project", "lantern", "portal", "northlight", "example"] {
+            assert!(find(&db, term, false).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn upgraded_policy_clears_obsolete_terms_without_touching_shelf() {
+        let mut db = fixture();
+        // Stage what slice 1 would have stored for a split label/value.
+        put(&mut db, 11, &line("ordinary hiddenvalue")).unwrap();
+        assert_eq!(find(&db, "hiddenvalue", false).unwrap(), [11]);
+        apply_redaction_policy(&db, "v2-config-a").unwrap();
+        assert!(find(&db, "hiddenvalue", false).unwrap().is_empty());
+        assert!(!indexed(&db, 11).unwrap());
+        assert_eq!(db.query_row("SELECT count(*) FROM items", [], |r| r.get::<_, i64>(0)).unwrap(), 4);
+        assert!(enabled(&db).unwrap());
+        let words = ["Password:", "hiddenvalue", "ordinary"].into_iter().enumerate()
+            .map(|(line, text)| Word { text: text.into(), line, r: [20., 20. * line as f32, 80., 14.] })
+            .collect::<Vec<_>>();
+        put(&mut db, 11, &sanitize(&words)).unwrap();
+        apply_redaction_policy(&db, "v2-config-a").unwrap();
+        assert_eq!(find(&db, "ordinary", false).unwrap(), [11]);
+        assert!(find(&db, "hiddenvalue", false).unwrap().is_empty());
+        set_enabled(&mut db, false).unwrap();
+        apply_redaction_policy(&db, "v2-config-b").unwrap();
+        assert!(!enabled(&db).unwrap());
     }
 
     #[test]
