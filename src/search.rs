@@ -1,0 +1,260 @@
+//! Local, disposable OCR shelf index. Only this module can produce indexable text.
+use crate::{ocr::Word, secrets};
+use rusqlite::{Connection, params};
+
+const ENABLED_SQL: &str = "coalesce((SELECT v FROM kv WHERE k='ocr_search_enabled'), '1') = '1'";
+pub struct SanitizedText(String);
+
+impl SanitizedText {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Store terms, not transcripts or bounding boxes. If a detected span touches
+/// a word, drop the entire word instead of leaving a fragment of a credential.
+pub fn sanitize(words: &[Word]) -> SanitizedText {
+    let mut body = String::new();
+    let mut line = String::new();
+    let mut words_with_text = Vec::new();
+    for group in words.chunk_by(|a, b| a.line == b.line) {
+        line.clear();
+        words_with_text.clear();
+        for w in group.iter().filter(|w| !w.text.is_empty()) {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            words_with_text.push((w, line.len()));
+            line.push_str(&w.text);
+        }
+        let spans = secrets::spans(&line);
+        let mut spans = spans.iter().peekable();
+        // OCR may split one token into several words. Treat visually touching
+        // pieces as one unit, consistent with what the redaction overlay hides.
+        for segment in words_with_text.chunk_by(|a, b| touching(a.0, b.0)) {
+            let (_, start) = segment[0];
+            let (last, offset) = segment[segment.len() - 1];
+            let end = offset + last.text.len();
+            while spans.peek().is_some_and(|s| s.end <= start) {
+                spans.next();
+            }
+            if spans.peek().is_none_or(|s| s.start >= end) {
+                if !body.is_empty() {
+                    body.push(' ');
+                }
+                body.push_str(&line[start..end]);
+            }
+        }
+    }
+    SanitizedText(body)
+}
+
+fn touching(a: &Word, b: &Word) -> bool {
+    let (a, b) = (a.r, b.r);
+    let gap = (a[0] - (b[0] + b[2])).max(b[0] - (a[0] + a[2]));
+    a[2] > 0.0 && b[2] > 0.0 && gap < 0.2 * a[3].max(b[3])
+}
+
+/// Run after the shelf's normal schema is ready, before any deletion.
+pub fn init(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "PRAGMA secure_delete=ON;
+         CREATE VIRTUAL TABLE IF NOT EXISTS shelf_ocr USING fts5(
+             terms, content='', contentless_delete=1, detail=none
+         );
+         CREATE TRIGGER IF NOT EXISTS shelf_ocr_delete AFTER DELETE ON items
+         BEGIN DELETE FROM shelf_ocr WHERE rowid=OLD.id; END;",
+    )
+}
+
+pub fn enabled(db: &Connection) -> rusqlite::Result<bool> {
+    let query = ["SELECT ", ENABLED_SQL].concat();
+    db.prepare_cached(&query)?.query_row([], |r| r.get(0))
+}
+
+/// Turning indexing off and clearing it are a single transaction. This
+/// doesn't change source images or promise forensic erasure of backups.
+pub fn set_enabled(db: &mut Connection, on: bool) -> rusqlite::Result<()> {
+    let tx = db.transaction()?;
+    tx.execute(
+        "INSERT INTO kv(k,v) VALUES('ocr_search_enabled',?1)
+         ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+        [if on { "1" } else { "0" }],
+    )?;
+    if !on {
+        // FTS5 delete-all removes the term index itself, not just its rows'
+        // visibility. SQLite secure_delete applies to the freed DB space.
+        tx.execute("INSERT INTO shelf_ocr(shelf_ocr) VALUES('delete-all')", [])?;
+    }
+    tx.commit()?;
+    if !on {
+        // Best effort: an active reader may pin the WAL. This is not needed
+        // for the logical wipe, and a busy checkpoint must not undo it.
+        let _ = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    }
+    Ok(())
+}
+
+/// Valid scans that produced no safe text still get an empty row. Unavailable
+/// and failed scans should not call this, so manual backfill can retry them.
+pub fn put(db: &mut Connection, id: i64, body: &SanitizedText) -> rusqlite::Result<bool> {
+    let query = [
+        "INSERT OR REPLACE INTO shelf_ocr(rowid,terms)
+         SELECT id,?2 FROM items WHERE id=?1 AND kind=0 AND ",
+        ENABLED_SQL,
+    ]
+    .concat();
+    Ok(db.prepare_cached(&query)?.execute(params![id, &body.0])? != 0)
+}
+
+/// One pass even for a large shelf; the caller still filters out unsaved shots.
+#[cfg(windows)]
+pub fn unindexed(db: &Connection) -> rusqlite::Result<Vec<i64>> {
+    let mut q = db.prepare_cached(
+        "SELECT i.id FROM items i WHERE i.kind=0
+         AND NOT EXISTS(SELECT 1 FROM shelf_ocr WHERE rowid=i.id)
+         ORDER BY i.created DESC, i.id DESC",
+    )?;
+    q.query_map([], |r| r.get(0))?.collect()
+}
+
+#[cfg(test)]
+fn indexed(db: &Connection, id: i64) -> rusqlite::Result<bool> {
+    db.prepare_cached("SELECT EXISTS(SELECT 1 FROM shelf_ocr WHERE rowid=?1)")?
+        .query_row([id], |r| r.get(0))
+}
+
+#[cfg(test)]
+fn count(db: &Connection) -> rusqlite::Result<i64> {
+    db.prepare_cached("SELECT count(*) FROM shelf_ocr")?.query_row([], |r| r.get(0))
+}
+
+/// The input is plain words, never raw MATCH syntax. A prefix on each word
+/// lets a partially typed query find a hit without a second prefix index.
+fn match_query(query: &str) -> String {
+    let mut out = String::new();
+    for word in query.split(|ch: char| !ch.is_alphanumeric()).filter(|s| !s.is_empty()).take(12) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push('"');
+        out.extend(word.chars().take(64));
+        out.push_str("\"*");
+    }
+    out
+}
+
+pub fn find(db: &Connection, query: &str, hidden: bool) -> rusqlite::Result<Vec<i64>> {
+    let terms = match_query(query);
+    if terms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = [
+        "SELECT i.id FROM shelf_ocr JOIN items i ON i.id=shelf_ocr.rowid
+         WHERE shelf_ocr MATCH ?1 AND i.kind=0 AND i.hidden=?2 AND ",
+        ENABLED_SQL,
+        " ORDER BY i.pinned DESC, i.ord DESC, i.id DESC",
+    ]
+    .concat();
+    let mut q = db.prepare_cached(&sql)?;
+    q.query_map(params![terms, hidden], |r| r.get(0))?.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE kv(k TEXT PRIMARY KEY,v TEXT NOT NULL);
+             CREATE TABLE items(
+                 id INTEGER PRIMARY KEY,kind INTEGER NOT NULL,hidden INTEGER NOT NULL,
+                 pinned INTEGER NOT NULL,ord REAL NOT NULL
+             );
+             INSERT INTO items VALUES (11,0,0,0,1),(12,0,1,1,2),(13,2,0,0,3),(14,0,0,0,4);",
+        ).unwrap();
+        init(&db).unwrap();
+        db
+    }
+
+    fn line(s: &str) -> SanitizedText {
+        sanitize(&s.split_whitespace().map(|t| Word {
+            text: t.into(), r: [0.; 4], line: 0,
+        }).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn punctuation_is_literal_and_hidden_requires_hidden_filter() {
+        let mut db = fixture();
+        assert!(enabled(&db).unwrap());
+        let text = line("Deadline Saturday near Lahore");
+        assert!(put(&mut db, 11, &text).unwrap());
+        assert!(put(&mut db, 12, &text).unwrap());
+        assert!(!put(&mut db, 13, &text).unwrap()); // Clips aren't OCR shots.
+        assert!(!put(&mut db, 404, &text).unwrap()); // Shot expired while OCR ran.
+        assert_eq!(find(&db, "\"dead: Satur(", false).unwrap(), [11]);
+        assert_eq!(find(&db, "DEAD", true).unwrap(), [12]);
+        assert!(find(&db, "!*()", false).unwrap().is_empty());
+        assert!(find(&db, "deadline OR absent", false).unwrap().is_empty());
+        assert_eq!(match_query(&"a ".repeat(120)).split_whitespace().count(), 12);
+    }
+
+    #[test]
+    fn discard_entire_secret_words_and_keep_other_lines() {
+        let mut db = fixture();
+        let mut words: Vec<_> = [
+            "Contact", "ada", "@", "studio", ".", "example", "for", "Screening",
+            "Key:", "secretnameX122",
+        ].into_iter().enumerate().map(|(i, text)| Word {
+            text: text.into(), r: [0.; 4], line: usize::from(i >= 8),
+        }).collect();
+        words.insert(1, Word { text: String::new(), r: [0.; 4], line: 0 });
+        let safe = sanitize(&words);
+        assert!(!safe.is_empty());
+        assert!(put(&mut db, 11, &safe).unwrap());
+        for fragment in ["ada", "studio", "example", "secretnamex122"] {
+            assert!(find(&db, fragment, false).unwrap().is_empty(), "{fragment}");
+        }
+        assert_eq!(find(&db, "contact screening", false).unwrap(), [11]);
+        // No transcript is recoverable from the FTS content column.
+        let body: Option<String> = db.query_row(
+            "SELECT terms FROM shelf_ocr WHERE rowid=11", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(body, None);
+    }
+
+    #[test]
+    fn drops_split_secret_suffix() {
+        let words = [
+            ("Demo", 0., 28.), ("sk-test_1234fakeABCD", 40., 125.),
+            ("xyz", 166., 18.), ("invoice", 196., 42.),
+        ].map(|(text, x, w)| Word {text: text.into(), r: [x, 0., w, 12.], line: 0});
+        assert_eq!(sanitize(&words).0, "Demo invoice");
+    }
+
+    #[test]
+    fn upsert_blank_delete_and_toggle_are_consistent() {
+        let mut db = fixture();
+        assert!(!indexed(&db, 11).unwrap());
+        put(&mut db, 11, &line("original")).unwrap();
+        put(&mut db, 11, &line("replacement")).unwrap();
+        assert_eq!(count(&db).unwrap(), 1);
+        assert!(find(&db, "original", false).unwrap().is_empty());
+        assert_eq!(find(&db, "replacement", false).unwrap(), [11]);
+        put(&mut db, 14, &sanitize(&[])).unwrap();
+        assert!(indexed(&db, 14).unwrap());
+        db.execute("DELETE FROM items WHERE id=11", []).unwrap();
+        assert!(!indexed(&db, 11).unwrap());
+        assert_eq!(count(&db).unwrap(), 1);
+        set_enabled(&mut db, false).unwrap();
+        init(&db).unwrap();
+        assert!(!enabled(&db).unwrap());
+        assert_eq!(count(&db).unwrap(), 0);
+        assert!(!put(&mut db, 14, &line("blocked")).unwrap());
+        set_enabled(&mut db, true).unwrap();
+        assert!(enabled(&db).unwrap());
+        assert!(!indexed(&db, 14).unwrap());
+        assert!(find(&db, "blocked", false).unwrap().is_empty());
+    }
+}

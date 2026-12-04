@@ -99,6 +99,10 @@ pub struct Store {
     pub items: Vec<Item>,
     pub settings: Settings,
     pub filter: Filter,
+    #[cfg(windows)]
+    search_hits: std::cell::RefCell<Option<std::collections::HashSet<i64>>>,
+    #[cfg(windows)]
+    pub search_enabled: bool,
     next_file: Cell<u64>,
     /// Shots indexed before their file is written. Never dropped as missing.
     unsaved: std::collections::HashSet<i64>,
@@ -211,6 +215,13 @@ impl Store {
         for c in ["app TEXT NOT NULL DEFAULT ''", "preview TEXT NOT NULL DEFAULT ''", "body TEXT", "secs INTEGER NOT NULL DEFAULT 0", "hidden INTEGER NOT NULL DEFAULT 0"] {
             let _ = db.execute(&format!("ALTER TABLE items ADD COLUMN {c}"), []);
         }
+        #[cfg(windows)]
+        let search_enabled = crate::search::init(&db)
+            .and_then(|()| crate::search::enabled(&db))
+            .unwrap_or_else(|_| {
+                crate::note("Could not open the OCR search index");
+                false
+            });
         use crate::vk::*;
         let mut s = Store {
             db,
@@ -229,6 +240,10 @@ impl Store {
                 last: None,
             },
             filter: Filter::All,
+            #[cfg(windows)]
+            search_hits: Default::default(),
+            #[cfg(windows)]
+            search_enabled,
             next_file: Cell::new(0),
             unsaved: Default::default(),
         };
@@ -350,13 +365,59 @@ impl Store {
     }
 
     pub fn shelf(&self) -> Vec<Vec<i64>> {
+        #[cfg(windows)]
+        if let Some(hits) = &*self.search_hits.borrow() {
+            // One tile per hit, not a stack of unrelated captures.
+            let hidden = self.filter == Filter::Hidden;
+            return self.items.iter().filter(|i| i.hidden == hidden && hits.contains(&i.id))
+                .map(|i| vec![i.id]).collect();
+        }
         match &self.filter {
             Filter::All => self.groups(|i| !i.hidden),
-            Filter::Clips => self.groups(|i| matches!(i.kind, Kind::Clip | Kind::Gif)),
+            Filter::Clips => self.groups(|i| !i.hidden && matches!(i.kind, Kind::Clip | Kind::Gif)),
             Filter::App(a) => self.groups(|i| !i.hidden && i.app.trim() == a.as_str()),
             Filter::Hidden => self.groups(|i| i.hidden),
             Filter::Apps => group_by_app(&self.items),
         }
+    }
+
+    #[cfg(windows)]
+    pub fn search_shelf(&self, query: &str) -> rusqlite::Result<()> {
+        *self.search_hits.borrow_mut() = None;
+        if !query.trim().is_empty() {
+            // On error show no results, not an unfiltered shelf.
+            *self.search_hits.borrow_mut() = Some(Default::default());
+            let hits = crate::search::find(&self.db, query, self.filter == Filter::Hidden)?;
+            *self.search_hits.borrow_mut() = Some(hits.into_iter().collect());
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn clear_search(&self) {
+        *self.search_hits.borrow_mut() = None;
+    }
+
+    #[cfg(windows)]
+    pub fn configure_search(&mut self, enabled: bool) -> rusqlite::Result<()> {
+        // Permit retry after an initialization failure, without blocking capture.
+        if enabled {
+            crate::search::init(&self.db)?;
+        }
+        crate::search::set_enabled(&mut self.db, enabled)?;
+        self.search_enabled = enabled;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn unindexed_shots(&self) -> rusqlite::Result<Vec<i64>> {
+        Ok(crate::search::unindexed(&self.db)?.into_iter()
+            .filter(|id| !self.unsaved.contains(id)).collect())
+    }
+
+    #[cfg(windows)]
+    pub fn save_search_text(&mut self, id: i64, body: &crate::search::SanitizedText) -> rusqlite::Result<bool> {
+        crate::search::put(&mut self.db, id, body)
     }
 
     pub fn has(&self, f: impl Fn(&Item) -> bool) -> bool {
@@ -443,8 +504,19 @@ impl Store {
             to = dir.join(format!("{title} {n}.{ext}"));
             n += 1;
         }
+        // Do not move the file if SQLite cannot update the row.
+        let tx = self.db.transaction().ok()?;
+        tx.execute("UPDATE items SET path=? WHERE id=?", params![to.to_string_lossy(), id]).ok()?;
         std::fs::rename(&from, &to).ok()?;
-        self.db.execute("UPDATE items SET path=? WHERE id=?", params![to.to_string_lossy(), id]).ok()?;
+        if tx.commit().is_err() {
+            if !from.exists() && std::fs::rename(&to, &from).is_ok() {
+                return None;
+            }
+            // Preserve the capture even if an external process blocks rollback.
+            crate::note("Could not restore the previous capture filename");
+            let _ = self.db.execute("UPDATE items SET path=? WHERE id=?", params![to.to_string_lossy(), id]);
+            return None;
+        }
         self.reload().ok()?;
         Some(to)
     }
@@ -732,6 +804,68 @@ mod tests {
         assert!(st.get(ok).unwrap().path.exists());
         drop(st);
         std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    fn rename_db_error_keeps_the_old_file_and_tile() {
+        let dir = std::env::temp_dir().join(format!("ledge-rename-{}-{}", std::process::id(), now_ms()));
+        let old = dir.join("Original.png");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&old, b"capture").unwrap();
+        let mut store = Store::open_at(&dir, dir.clone()).unwrap();
+        let id = store.add(&old, Kind::Shot, &Frame::new(4, 4), "", 0).unwrap();
+        store.db.execute_batch("CREATE TRIGGER deny_path BEFORE UPDATE OF path ON items BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
+        assert!(store.rename(id, "New title").is_none());
+        store.reload().unwrap();
+        assert_eq!(store.get(id).unwrap().path, old);
+        assert_eq!(std::fs::read(&old).unwrap(), b"capture");
+        assert!(!dir.join("New title.png").exists());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ocr_index_follows_the_id_and_expires_with_the_shelf_row() {
+        use crate::{ocr::Word, search};
+        let dir = std::env::temp_dir().join(format!("ledge-index-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Capture.png");
+        std::fs::write(&file, b"capture").unwrap();
+        let mut store = Store::open_at(&dir, dir.clone()).unwrap();
+        search::init(&store.db).unwrap();
+        let id = store.add(&file, Kind::Shot, &Frame::new(4, 4), "", 0).unwrap();
+        let text = search::sanitize(&[Word { text: "skybridge".into(), r: [0., 1820., 100., 16.], line: 0 }]);
+        assert!(search::put(&mut store.db, id, &text).unwrap());
+        let named = store.rename(id, "Outline").unwrap();
+        assert_eq!(search::find(&store.db, "skybridge", false).unwrap(), [id]);
+        store.set_hidden(&[id], true).unwrap();
+        assert!(search::find(&store.db, "skybridge", false).unwrap().is_empty());
+        assert_eq!(search::find(&store.db, "skybridge", true).unwrap(), [id]);
+        store.db.execute("UPDATE items SET created=0 WHERE id=?", [id]).unwrap();
+        store.reload().unwrap();
+        assert!(search::find(&store.db, "skybridge", true).unwrap().is_empty());
+        assert!(named.exists()); // expiry removes search/shelf data, not the picture
+        assert_eq!(store.db.query_row("SELECT count(*) FROM shelf_ocr", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hidden_clip_cannot_appear_in_clips() {
+        let dir = std::env::temp_dir().join(format!("ledge-clips-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("clip.mp4");
+        std::fs::write(&file, b"clip").unwrap();
+        let mut store = Store::open_at(&dir, dir.clone()).unwrap();
+        let id = store.add(&file, Kind::Clip, &Frame::new(4, 4), "", 0).unwrap();
+        store.db.execute("UPDATE items SET hidden=1 WHERE id=?", [id]).unwrap();
+        store.reload().unwrap();
+        store.filter = Filter::Clips;
+        assert!(store.shelf().is_empty());
+        store.filter = Filter::Hidden;
+        assert_eq!(store.shelf(), vec![vec![id]]);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
