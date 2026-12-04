@@ -67,7 +67,7 @@ Verify downloads anytime against `SHA256SUMS.txt` (and `SHA256SUMS-linux.txt`) a
 
 Blur before you shoot. Drag over anything, or click a word and it is gone. **The pixels are destroyed, not covered.**
 
-Press `B` and Ledge Grab automatically outlines emails, card numbers, phone numbers, and API keys using Windows' built-in offline OCR. Press `B` again to wipe them all. `E` is a smart eraser that seamlessly fills in the background as if nothing was ever there.
+Press `B` and Ledge Grab outlines suspected emails, card numbers, phone numbers, and API keys with offline Windows OCR. Press `B` again to apply the masks it found. Add client terms, domains and project phrases in **Settings → Redaction rules**. For reviewable export-only PNG copies, see [local rules and batch redaction](docs/redaction-presets.md). `E` is a smart eraser that fills from the surrounding background.
 
 <p align="center">
   <img src="docs/secrets.png" alt="An email, a card number, an API key and a phone number outlined, the rest left alone" width="70%">
@@ -100,6 +100,10 @@ Pictures\Ledge Grab\2026-11-25\Notepad\2026-11-25 14.30.52.017 1.png
 ```
 
 Existing files stay in their original locations. In Settings, **Save screenshots without preview** keeps new screenshots off the peek and skips the thumbnail pop-up while keeping the normal save and copy behavior. Use **Hidden** to find or restore them before they age out of history, or open the save folder at any time. This switch does not hide older visible screenshots retroactively or alter video recordings.
+
+**Find a screenshot (Windows):** Open the shelf and click Search or press `Ctrl+F` while the pointer is over it. Search words from the screenshot, not just its filename. `Esc` closes search. Open **Hidden** first to search hidden screenshots. New screenshots are indexed automatically with Windows' offline OCR. Settings → **Index existing shots** scans older shelf items on demand; startup never scans them. Switching **Offline OCR index** off clears the index and stops adding new entries.
+
+The index stores searchable terms locally, not OCR transcripts, coordinates, or search queries. Known secret matches are omitted, but OCR can miss sensitive text. Switching off doesn't redact or delete screenshot files. See [the Windows smoke test](docs/ocr-shelf-search.md).
 
 New shortcuts are active only while the ledge is open and the pointer is over it:
 

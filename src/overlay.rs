@@ -1,4 +1,6 @@
 //! The frozen screen: pick a region, hide things, draw on it.
+use crate::redaction_presets::Presets;
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 use crate::anim::{Anim, Curve};
 use crate::capture::*;
 use crate::gfx::*;
@@ -117,6 +119,7 @@ struct Anno {
 enum Bar {
     Tool(Tool),
     Secrets,
+    ScanStatus(&'static str),
     Color(usize),
     Undo,
     Cancel,
@@ -129,6 +132,7 @@ struct Pane {
     s: f32,
     dirty: bool,
     words: Arc<Mutex<Option<Vec<Word>>>>,
+    scan: Arc<AtomicU8>,
     /// Emails, keys and the like, in pane pixels.
     secrets: Arc<Mutex<Vec<RECT>>>,
     /// Frame rows changed since the last upload.
@@ -165,6 +169,7 @@ pub struct Overlay {
     was_animating: bool,
     fly: Option<Fly>,
     ocr_started: bool,
+    presets: Option<Arc<Presets>>,
     pub opened_ms: f64,
 }
 
@@ -189,7 +194,7 @@ fn covers(a: &RECT, b: &RECT) -> bool {
 }
 
 impl Overlay {
-    pub fn open(g: &Gfx, inst: HINSTANCE, mode: Mode) -> Result<Overlay> {
+    pub fn open(g: &Gfx, inst: HINSTANCE, mode: Mode, presets: Option<Arc<Presets>>) -> Result<Overlay> {
         let t0 = Instant::now();
         let mons = monitors();
         let cur = cursor();
@@ -244,6 +249,7 @@ impl Overlay {
                 s: m.dpi as f32 / 96.0,
                 dirty: true,
                 words: Default::default(),
+                scan: Default::default(),
                 secrets: Default::default(),
                 stale: None,
             });
@@ -271,6 +277,7 @@ impl Overlay {
             was_animating: false,
             fly: None,
             ocr_started: false,
+            presets,
             opened_ms: 0.0,
         };
         for (p, f) in o.panes.iter_mut().zip(&gpu) {
@@ -663,6 +670,10 @@ impl Overlay {
             x += 8.0;
             put(Bar::Secrets, g.measure(&format!("Hide {found}"), 13.0, 600) + 26.0, &mut x);
         }
+        if self.tool.hides() && let Some(status) = self.scan_status() {
+            x += 6.0;
+            put(Bar::ScanStatus(status), g.measure(status, 12.0, 500) + 16.0, &mut x);
+        }
         if self.tool != Tool::Region && !self.tool.hides() {
             x += 8.0;
             for n in 0..COLORS.len() {
@@ -736,6 +747,7 @@ impl Overlay {
                 Bar::Tool(Tool::Pixelate) => c.text("Pixelate", r, 13.0, ink, 1.0, Align::Center),
                 Bar::Tool(Tool::Erase) => c.icon(0xE75C, r, 16.0, ink, 1.0),
                 Bar::Secrets => {}
+                Bar::ScanStatus(status) => c.text(status, r, 12.0, DIM, 1.0, Align::Center),
                 Bar::Tool(Tool::Box) => c.stroke(R::new(cx - 8.0, cy - 6.0, 16.0, 12.0), 2.0, 1.6, ink, 1.0),
                 Bar::Tool(Tool::Arrow) => arrow(c, (cx - 7.0, cy + 7.0), (cx + 7.0, cy - 7.0), 1.6, ink, 1.0),
                 Bar::Tool(Tool::Pen) => c.icon(0xE70F, r, 15.0, ink, 1.0),
@@ -788,20 +800,42 @@ impl Overlay {
         self.hide(all);
     }
 
+    fn scan_status(&self) -> Option<&'static str> {
+        if self.presets.is_none() {
+            return Some("Fix redaction rules");
+        }
+        let has = |code| self.panes.iter().any(|p| p.scan.load(Relaxed) == code);
+        if has(4) { Some("OCR failed · review") }
+        else if has(3) { Some("OCR unavailable") }
+        else if has(1) { Some("Scanning text…") }
+        else { None }
+    }
+
     fn start_ocr(&mut self) {
         if std::mem::replace(&mut self.ocr_started, true) {
             return;
         }
+        let presets = self.presets.clone().unwrap_or_default();
         for (p, f) in self.panes.iter().zip(&self.frames) {
-            let (out, secrets, f) = (p.words.clone(), p.secrets.clone(), f.clone());
+            let (out, secrets, scan, f) = (p.words.clone(), p.secrets.clone(), p.scan.clone(), f.clone());
+            let presets = presets.clone();
+            scan.store(1, Relaxed);
             let hwnd = p.hwnd.0 as isize;
             std::thread::spawn(move || {
-                let w = crate::ocr::words(&f).unwrap_or_default();
-                *secrets.lock().unwrap() = crate::secrets::find(&w)
-                    .into_iter()
-                    .map(|r| redact::padded(crate::secrets::snug(&f, &w, r)))
-                    .collect();
-                *out.lock().unwrap() = Some(w);
+                use crate::ocr::ScanError;
+                let status = match crate::ocr::full_words(&f, || false) {
+                    Ok(w) => {
+                        *secrets.lock().unwrap() = crate::secrets::find_with_presets(&w, &presets)
+                            .into_iter()
+                            .map(|r| redact::padded(crate::secrets::snug(&f, &w, r)))
+                            .collect();
+                        *out.lock().unwrap() = Some(w);
+                        2
+                    }
+                    Err(ScanError::Unavailable) => 3,
+                    Err(_) => 4,
+                };
+                scan.store(status, Relaxed);
                 unsafe {
                     let _ = PostMessageW(Some(HWND(hwnd as *mut _)), WM_NULL, WPARAM(0), LPARAM(0));
                 }
@@ -1039,7 +1073,7 @@ impl Overlay {
                 Some(Bar::Undo) => self.undo(),
                 Some(Bar::Secrets) => self.hide_secrets(),
                 Some(Bar::Cancel) => return Outcome::Cancel,
-                None => {}
+                Some(Bar::ScanStatus(_)) | None => {}
             }
             self.touch();
             return Outcome::None;

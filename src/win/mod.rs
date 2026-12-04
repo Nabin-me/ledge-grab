@@ -1,4 +1,8 @@
 //! The Windows app: Win32 message loop, Direct2D ledge, hooks and capture.
+pub(crate) mod search_edit;
+mod shelf_ocr;
+#[cfg(test)]
+mod live_ocr_test;
 #[path = "../capture.rs"]
 pub mod capture;
 #[path = "../clip.rs"]
@@ -53,6 +57,7 @@ pub const WM_RUN: u32 = WM_APP + 2;
 const WM_WORK: u32 = WM_APP + 3;
 const WM_KEY: u32 = WM_APP + 4;
 pub const WM_PICK_FOLDER: u32 = WM_APP + 5;
+pub const WM_SEARCH_EDIT: u32 = WM_APP + 10;
 const WM_PASTED: u32 = WM_APP + 6;
 const WM_NOTCH_KEY: u32 = WM_APP + 7;
 /// A Sequential Copy step to run outside WM_RENDERFORMAT; wparam is a `Then`.
@@ -87,9 +92,8 @@ enum Work {
     Shot(Frame, String),
     Text(String),
     /// A shot's file write finished.
-    Saved(i64, bool),
-    /// What a shot turned out to say.
-    Name(i64, String),
+    Saved(i64, bool, bool, Option<u64>),
+    Indexed(shelf_ocr::Finished),
     Clip(Option<rec::Clip>),
     Gif(Option<(PathBuf, i64)>),
     ScrollPdf(Result<(PathBuf, Frame, String, scroll_pdf::End), (&'static str, &'static str)>),
@@ -116,6 +120,7 @@ pub struct App {
     pub jobs: usize,
     /// Last picture another app copied.
     seen: u64,
+    shelf_ocr: shelf_ocr::ShelfOcr,
     quitting: bool,
     pub interval: Option<RECT>,
     scroll_pdf_stop: Option<Arc<AtomicBool>>,
@@ -575,21 +580,11 @@ impl App {
         };
         let id = self.store.add_unsaved(&path, &thumb, app).ok()?;
         let main = self.main.0 as isize;
+        let index_generation = self.ocr_epoch();
         std::thread::spawn(move || {
             let ok = !save_should_fail() && store::write_file(&path, &store::encode_png(&f)).is_ok();
             note(&format!("saved_ms {:.1} {ok}", t.elapsed().as_secs_f64() * 1e3));
-            post(main, Work::Saved(id, ok));
-            if !ok {
-                return;
-            }
-            if named {
-                // The top says what it is; long captures needn't be read whole.
-                let top = f.crop(RECT { left: 0, top: 0, right: f.w.min(4000), bottom: f.h.min(1600) });
-                drop(f);
-                if let Some(t) = ocr::words(&top).ok().and_then(|w| store::title(&w)) {
-                    post(main, Work::Name(id, t));
-                }
-            }
+            post(main, Work::Saved(id, ok, named, index_generation));
         });
         unsafe {
             SetTimer(Some(self.main), T_TRIM, 4000, None);
@@ -778,7 +773,7 @@ impl App {
             }
             m => {
                 let m = if m == Mode::Last { Mode::Region } else { m };
-                match Overlay::open(&self.g, self.inst, m) {
+                match Overlay::open(&self.g, self.inst, m, self.store.presets.clone()) {
                     Ok(o) => {
                         note(&format!("overlay_ms {:.1}", o.opened_ms));
                         self.overlay = Some(o);
@@ -1252,11 +1247,16 @@ pub extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, l: LPARAM) -> LRES
         return fallback();
     }
     match msg {
-        WM_HOTKEY => match wp.0 {
-            1 => a.start(n, Mode::Region),
-            2 => a.start(n, Mode::Screen),
-            4 => a.start(n, Mode::Clip),
-            _ => a.front_window(n),
+        WM_HOTKEY => {
+            if n.close_search(&a.store) {
+                n.show(&a.g, &a.store, View::Shelf);
+            }
+            match wp.0 {
+                1 => a.start(n, Mode::Region),
+                2 => a.start(n, Mode::Screen),
+                4 => a.start(n, Mode::Clip),
+                _ => a.front_window(n),
+            }
         },
         WM_RUN => {
             if let Some(m) = Mode::ALL.get(wp.0) {
@@ -1277,8 +1277,11 @@ pub extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, l: LPARAM) -> LRES
                         n.flash(&a.g, &a.store, id);
                     }
                 }
-                Work::Saved(id, true) => a.store.saved(id),
-                Work::Saved(id, false) => {
+                Work::Saved(id, true, named, epoch) => {
+                    a.store.saved(id);
+                    a.queue_ocr(id, named, epoch);
+                }
+                Work::Saved(id, false, _, _) => {
                     note("shot save failed");
                     let on_clipboard = a.clip.contains(&id);
                     // The image itself may still be on the clipboard; only the shelf entry goes.
@@ -1292,12 +1295,7 @@ pub extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, l: LPARAM) -> LRES
                     };
                     n.notice(&a.g, &a.store, "Couldn't save the screenshot", hint);
                 }
-                Work::Name(id, t) => {
-                    // Never under a drag in progress.
-                    if !n.modal {
-                        a.name(id, &t);
-                    }
-                }
+                Work::Indexed(result) => a.finish_ocr(n, result),
                 Work::Clip(c) => {
                     // Ended by itself: the recorder hit its limit or failed.
                     if a.rec.is_some() {
@@ -1376,6 +1374,7 @@ pub extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, l: LPARAM) -> LRES
             }
         }
         WM_NOTCH_KEY => n.key(a, wp.0 as u32, l.0 as u32),
+        WM_SEARCH_EDIT => n.search_message(a, wp.0, HWND(l.0 as *mut _)),
         // A paste key was seen; the swap waits for the target's read.
         WM_PASTED => n.repaint(),
         WM_QUEUE_STEP => a.queue_step(n, code_then(wp.0)),
@@ -1632,6 +1631,16 @@ fn composition_failed(err: windows::core::Error) -> ! {
     restart()
 }
 
+pub(crate) fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    unsafe {
+        let _ = AttachConsole(u32::MAX);
+    }
+}
+
 pub fn run() {
     unsafe {
         let preview = scroll_pdf_preview();
@@ -1683,6 +1692,7 @@ pub fn run() {
             floats: Vec::new(),
             jobs: 0,
             seen: 0,
+            shelf_ocr: Default::default(),
             quitting: false,
             interval: None,
             scroll_pdf_stop: None,
@@ -1740,8 +1750,12 @@ pub fn run() {
                     }
                     return;
                 }
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                // Normal Windows text editing; no search text enters a keyboard hook.
+                let handled = msg.message == WM_KEYDOWN && (&*np).search_key(&msg);
+                if !handled {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
                 if input_start.elapsed() >= INPUT_SLICE {
                     drained = false;
                     break;
