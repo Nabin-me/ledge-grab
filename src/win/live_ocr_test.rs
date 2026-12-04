@@ -3,10 +3,9 @@
 
 use crate::{frame::Frame, ocr, search};
 use rusqlite::Connection;
-use windows::Media::Ocr::OcrEngine;
+use std::{sync::Arc, thread};
 use windows::Win32::Foundation::COLORREF;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::core::w;
 
 const ADDRESS: &str = "ada@northlight.example";
@@ -25,22 +24,11 @@ impl Drop for MemoryDc {
     }
 }
 
-fn fixture_height() -> i32 {
-    unsafe {
-        RoInitialize(RO_INIT_MULTITHREADED).expect("initialize Windows Runtime");
-        let cap = OcrEngine::MaxImageDimension();
-        RoUninitialize();
-        let cap = i32::try_from(cap.expect("query the installed Windows Media OCR image limit"))
-            .expect("OCR image limit fits a Windows bitmap");
-        // The marker sits past the limit, so a top crop or a first-tile-only
-        // scan would both miss it.
-        assert!((1..=16_384).contains(&cap), "unexpected native limit {cap}");
-        2300.max(cap + 256)
-    }
-}
-
 fn fixture() -> Frame {
-    let (width, height) = (1100, fixture_height());
+    // Don't query a WinRT factory here. On the Windows 11 machine that
+    // reproduced the crash, the engine limit is 10,000 px, so this also
+    // exercises multiple tiles and catches a return to top-only OCR.
+    let (width, height) = (1100, 10_256);
     let byte_count = (width * height * 4) as usize;
     unsafe {
         let info = BITMAPINFO {
@@ -90,17 +78,29 @@ fn fixture() -> Frame {
 #[test]
 #[ignore = "requires Windows Media OCR and an installed English OCR language"]
 fn live_media_ocr_indexes_tall_frame_without_dummy_address() {
-    let words = ocr::full_words(&fixture(), || false)
-        .expect("run native Windows OCR (install the English OCR language if unavailable)");
-    let recognized = ocr::text(&words).to_ascii_lowercase();
+    let frame = Arc::new(fixture());
+    // Deliberately no outer COM initialization. Join worker 1 before even
+    // spawning worker 2, so no live thread can mask a torn-down MTA.
+    for pass in 1..=2 {
+        let frame = Arc::clone(&frame);
+        let words = thread::spawn(move || ocr::full_words(&frame, || false))
+            .join().expect("native OCR worker panicked")
+            .expect("run native Windows OCR (install the English OCR language if unavailable)");
+        assert_scan(&words);
+        eprintln!("Native OCR worker {pass}: tall marker indexed; dummy email excluded.");
+    }
+}
+
+fn assert_scan(words: &[ocr::Word]) {
+    let recognized = ocr::text(words).to_ascii_lowercase();
     let compact: String = recognized.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
         compact.contains(ADDRESS),
         "OCR must recognize the complete dummy address before testing sanitization: {recognized:?}"
     );
     assert!(
-        words.iter().any(|w| w.text.eq_ignore_ascii_case(MARKER) && w.r[1] > 1600.0),
-        "OCR did not find the marker below the old 1600 px crop: {recognized:?}"
+        words.iter().any(|w| w.text.eq_ignore_ascii_case(MARKER) && w.r[1] > 10_000.0),
+        "OCR did not find the marker in the bottom of the tall fixture: {recognized:?}"
     );
 
     let mut db = Connection::open_in_memory().unwrap();
@@ -110,7 +110,7 @@ fn live_media_ocr_indexes_tall_frame_without_dummy_address() {
          INSERT INTO items VALUES(1,0,0,0,0);",
     ).unwrap();
     search::init(&db).unwrap();
-    assert!(search::put(&mut db, 1, &search::sanitize(&words)).unwrap());
+    assert!(search::put(&mut db, 1, &search::sanitize(words)).unwrap());
     assert_eq!(search::find(&db, MARKER, false).unwrap(), [1]);
     for term in ["ada", "northlight", "example"] {
         assert!(search::find(&db, term, false).unwrap().is_empty(), "indexed dummy address fragment: {term}");
