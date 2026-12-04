@@ -1,4 +1,5 @@
 //! The Windows app: Win32 message loop, Direct2D ledge, hooks and capture.
+mod shelf_ocr;
 #[path = "../capture.rs"]
 pub mod capture;
 #[path = "../clip.rs"]
@@ -87,9 +88,8 @@ enum Work {
     Shot(Frame, String),
     Text(String),
     /// A shot's file write finished.
-    Saved(i64, bool),
-    /// What a shot turned out to say.
-    Name(i64, String),
+    Saved(i64, bool, bool, Option<u64>),
+    Indexed(shelf_ocr::Finished),
     Clip(Option<rec::Clip>),
     Gif(Option<(PathBuf, i64)>),
     ScrollPdf(Result<(PathBuf, Frame, String, scroll_pdf::End), (&'static str, &'static str)>),
@@ -116,6 +116,7 @@ pub struct App {
     pub jobs: usize,
     /// Last picture another app copied.
     seen: u64,
+    shelf_ocr: shelf_ocr::ShelfOcr,
     quitting: bool,
     pub interval: Option<RECT>,
     scroll_pdf_stop: Option<Arc<AtomicBool>>,
@@ -575,21 +576,11 @@ impl App {
         };
         let id = self.store.add_unsaved(&path, &thumb, app).ok()?;
         let main = self.main.0 as isize;
+        let index_generation = self.ocr_epoch();
         std::thread::spawn(move || {
             let ok = !save_should_fail() && store::write_file(&path, &store::encode_png(&f)).is_ok();
             note(&format!("saved_ms {:.1} {ok}", t.elapsed().as_secs_f64() * 1e3));
-            post(main, Work::Saved(id, ok));
-            if !ok {
-                return;
-            }
-            if named {
-                // The top says what it is; long captures needn't be read whole.
-                let top = f.crop(RECT { left: 0, top: 0, right: f.w.min(4000), bottom: f.h.min(1600) });
-                drop(f);
-                if let Some(t) = ocr::words(&top).ok().and_then(|w| store::title(&w)) {
-                    post(main, Work::Name(id, t));
-                }
-            }
+            post(main, Work::Saved(id, ok, named, index_generation));
         });
         unsafe {
             SetTimer(Some(self.main), T_TRIM, 4000, None);
@@ -1277,8 +1268,11 @@ pub extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, l: LPARAM) -> LRES
                         n.flash(&a.g, &a.store, id);
                     }
                 }
-                Work::Saved(id, true) => a.store.saved(id),
-                Work::Saved(id, false) => {
+                Work::Saved(id, true, named, epoch) => {
+                    a.store.saved(id);
+                    a.queue_ocr(id, named, epoch);
+                }
+                Work::Saved(id, false, _, _) => {
                     note("shot save failed");
                     let on_clipboard = a.clip.contains(&id);
                     // The image itself may still be on the clipboard; only the shelf entry goes.
@@ -1292,12 +1286,7 @@ pub extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, l: LPARAM) -> LRES
                     };
                     n.notice(&a.g, &a.store, "Couldn't save the screenshot", hint);
                 }
-                Work::Name(id, t) => {
-                    // Never under a drag in progress.
-                    if !n.modal {
-                        a.name(id, &t);
-                    }
-                }
+                Work::Indexed(result) => a.finish_ocr(n, result),
                 Work::Clip(c) => {
                     // Ended by itself: the recorder hit its limit or failed.
                     if a.rec.is_some() {
@@ -1683,6 +1672,7 @@ pub fn run() {
             floats: Vec::new(),
             jobs: 0,
             seen: 0,
+            shelf_ocr: Default::default(),
             quitting: false,
             interval: None,
             scroll_pdf_stop: None,
