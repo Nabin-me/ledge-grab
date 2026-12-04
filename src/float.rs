@@ -25,6 +25,18 @@ pub struct Float {
     hover: bool,
 }
 
+/// Owns the hidden HWND until the float has a surface and a first frame.
+struct PendingFloatWindow(HWND);
+
+impl Drop for PendingFloatWindow {
+    fn drop(&mut self) {
+        // The guard lives on the same thread that created the window.
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
 fn rect(h: HWND) -> RECT {
     let mut r = RECT::default();
     unsafe {
@@ -62,6 +74,7 @@ impl Float {
                 Some(inst),
                 None,
             )?;
+            let pending = PendingFloatWindow(hwnd);
             let surf = g.surface(hwnd, w, h)?;
             let mut fl = Float {
                 hwnd,
@@ -78,6 +91,8 @@ impl Float {
             fl.surf.frame(g, false, |c| up = c.upload(f).ok())?;
             fl.bmp = up;
             fl.draw(g)?;
+            // The caller now owns the window and closes it through Float::close.
+            std::mem::forget(pending);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             Ok(fl)
         }
@@ -204,5 +219,39 @@ impl Float {
         if self.surf.resize(w as i32, h as i32).is_ok() {
             let _ = self.draw(g);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_setup_destroys_hidden_window() -> Result<()> {
+        // Stock class so the test needs neither a GPU surface nor the app's wndproc.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let setup = || -> Result<()> {
+            let _pending = PendingFloatWindow(hwnd);
+            assert!(unsafe { IsWindow(Some(hwnd)).as_bool() });
+            Err(E_FAIL.into())
+        };
+        assert_eq!(setup().unwrap_err().code(), E_FAIL);
+        assert!(!unsafe { IsWindow(Some(hwnd)).as_bool() });
+        Ok(())
     }
 }
