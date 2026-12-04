@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
-use windows::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use crate::win::search_edit::SearchEdit;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -450,8 +450,8 @@ impl Notch {
                 SWP_NOACTIVATE,
             );
         }
-        if let Some(edit) = &self.search {
-            edit.place(r, self.s, PAD, !self.hidden);
+        if let Some(edit) = &mut self.search {
+            edit.place(r, self.mon.dpi, PAD, !self.hidden);
         }
         self.dirty = true;
     }
@@ -563,7 +563,7 @@ impl Notch {
             return;
         }
         if self.search.is_none() {
-            match SearchEdit::new(self.sensor, app.store.filter == Filter::Hidden) {
+            match SearchEdit::new(self.sensor, app.store.filter == Filter::Hidden, self.mon.dpi) {
                 Ok(edit) => self.search = Some(edit),
                 Err(_) => {
                     self.fail();
@@ -592,14 +592,24 @@ impl Notch {
 
     pub fn search_key(&self, msg: &MSG) -> bool {
         let Some(edit) = self.search.as_ref().filter(|s| s.edit == msg.hwnd) else { return false };
+        if !self.search_focused() {
+            return false;
+        }
         unsafe {
+            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_MENU.0 as i32) >= 0;
             match VIRTUAL_KEY(msg.wParam.0 as u16) {
                 VK_ESCAPE => {
                     let _ = PostMessageW(Some(self.sensor), crate::WM_SEARCH_EDIT, WPARAM(1), LPARAM(edit.host.0 as isize));
                     true
                 }
-                VK_F if GetKeyState(VK_CONTROL.0 as i32) < 0 => {
-                    SendMessageW(edit.edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                VK_A | VK_F if ctrl => {
+                    edit.select_all();
+                    true
+                }
+                VK_BACK if ctrl && GetKeyState(VK_SHIFT.0 as i32) >= 0 => {
+                    edit.delete_previous_word();
+                    // The pump skips TranslateMessage for handled keys, so this
+                    // chord cannot enqueue the native DEL / 0x7F WM_CHAR.
                     true
                 }
                 _ => false,

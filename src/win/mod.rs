@@ -1,6 +1,8 @@
 //! The Windows app: Win32 message loop, Direct2D ledge, hooks and capture.
 pub(crate) mod search_edit;
 mod shelf_ocr;
+#[cfg(test)]
+mod live_ocr_test;
 #[path = "../capture.rs"]
 pub mod capture;
 #[path = "../clip.rs"]

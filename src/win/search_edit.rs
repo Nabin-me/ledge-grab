@@ -1,7 +1,7 @@
 //! Native, focusable search input. The rest of the ledge stays non-activating.
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::Controls::{EM_LIMITTEXT, EM_SETCUEBANNER};
+use windows::Win32::UI::Controls::{EM_GETSEL, EM_LIMITTEXT, EM_REPLACESEL, EM_SETCUEBANNER, EM_SETSEL};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Result, w};
@@ -12,10 +12,12 @@ pub(crate) struct SearchEdit {
     pub(crate) host: HWND,
     pub(crate) edit: HWND,
     previous: HWND,
+    font: HFONT,
+    font_dpi: u32,
 }
 
 impl SearchEdit {
-    pub(crate) fn new(owner: HWND, hidden: bool) -> Result<Self> {
+    pub(crate) fn new(owner: HWND, hidden: bool, dpi: u32) -> Result<Self> {
         unsafe {
             let inst: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?.into();
             let class = w!("LedgeGrabSearch");
@@ -45,7 +47,9 @@ impl SearchEdit {
             SendMessageW(edit, EM_LIMITTEXT, Some(WPARAM(256)), None);
             SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(if hidden { w!("Search hidden screenshots") } else { w!("Search screenshot text") }.as_ptr() as isize)));
             let _ = SetWindowDisplayAffinity(host, WDA_EXCLUDEFROMCAPTURE);
-            Ok(Self { host, edit, previous })
+            let mut this = Self { host, edit, previous, font: HFONT::default(), font_dpi: 0 };
+            this.sync_font(dpi);
+            Ok(this)
         }
     }
 
@@ -64,11 +68,36 @@ impl SearchEdit {
             if in_search && IsWindow(Some(self.previous)).as_bool() {
                 let _ = SetForegroundWindow(self.previous);
             }
-            let _ = DestroyWindow(self.host);
+            // Drop destroys our host and its EDIT before freeing the font.
         }
     }
 
-    pub(crate) fn place(&self, shelf: RECT, scale: f32, pad: f32, visible: bool) {
+    fn sync_font(&mut self, dpi: u32) {
+        let dpi = dpi.max(1);
+        if dpi == self.font_dpi {
+            return;
+        }
+        self.font_dpi = dpi;
+        unsafe {
+            let font = CreateFontW(
+                search_font_height(dpi), 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0,
+                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                u32::from(DEFAULT_PITCH.0 | FF_DONTCARE.0), w!("Segoe UI"),
+            );
+            if font.is_invalid() {
+                return; // Keep the last assigned (or stock) font if creation fails.
+            }
+            SendMessageW(self.edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            let old = std::mem::replace(&mut self.font, font);
+            if !old.is_invalid() {
+                let _ = DeleteObject(old.into());
+            }
+        }
+    }
+
+    pub(crate) fn place(&mut self, shelf: RECT, dpi: u32, pad: f32, visible: bool) {
+        let scale = dpi as f32 / 96.0;
+        self.sync_font(dpi);
         let px = |d: f32| (d * scale).round() as i32;
         let width = (shelf.right - shelf.left - px(pad * 2.0)).max(1);
         let h = px(25.0).max(1);
@@ -82,11 +111,92 @@ impl SearchEdit {
         }
     }
 
-    pub(crate) fn query(&self) -> String {
+    pub(crate) fn select_all(&self) {
+        unsafe {
+            SendMessageW(self.edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        }
+    }
+
+    pub(crate) fn delete_previous_word(&self) {
+        unsafe {
+            let mut start = 0u32;
+            let mut end = 0u32;
+            SendMessageW(
+                self.edit, EM_GETSEL, Some(WPARAM((&mut start as *mut u32) as usize)),
+                Some(LPARAM((&mut end as *mut u32) as isize)),
+            );
+            let (text, len) = self.text();
+            if let Some((from, to)) = previous_word_range(&text[..len], start as usize, end as usize) {
+                SendMessageW(self.edit, EM_SETSEL, Some(WPARAM(from)), Some(LPARAM(to as isize)));
+                // Keep the native EDIT undo buffer, caret, and EN_CHANGE notification.
+                SendMessageW(self.edit, EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(w!("").as_ptr() as isize)));
+            }
+        }
+    }
+
+    fn text(&self) -> ([u16; 257], usize) {
         let mut text = [0u16; 257];
         let len = unsafe { GetWindowTextW(self.edit, &mut text) };
-        String::from_utf16_lossy(&text[..len.max(0) as usize])
+        (text, len.max(0) as usize)
     }
+
+    pub(crate) fn query(&self) -> String {
+        let (text, len) = self.text();
+        String::from_utf16_lossy(&text[..len])
+    }
+}
+
+impl Drop for SearchEdit {
+    fn drop(&mut self) {
+        unsafe {
+            if IsWindow(Some(self.host)).as_bool() {
+                let _ = DestroyWindow(self.host);
+            }
+            if !self.font.is_invalid() && !IsWindow(Some(self.edit)).as_bool() {
+                let _ = DeleteObject(self.font.into());
+            }
+        }
+    }
+}
+
+fn search_font_height(dpi: u32) -> i32 {
+    // Negative LOGFONT height selects glyph height, rather than the cell height.
+    -(((13 * i64::from(dpi) + 48) / 96).max(1) as i32)
+}
+
+fn previous_word_range(text: &[u16], start: usize, end: usize) -> Option<(usize, usize)> {
+    let (mut start, mut end) = (start.min(end).min(text.len()), start.max(end).min(text.len()));
+    let splits_pair = |i: usize| {
+        i > 0 && i < text.len() && (0xd800..=0xdbff).contains(&text[i - 1])
+            && (0xdc00..=0xdfff).contains(&text[i])
+    };
+    if splits_pair(start) {
+        start -= 1;
+    }
+    if splits_pair(end) {
+        end += 1;
+    }
+    if start != end {
+        return Some((start, end));
+    }
+    let prefix = String::from_utf16_lossy(&text[..start]);
+    let mut chars = prefix.chars().rev().peekable();
+    while chars.peek().is_some_and(|c| c.is_whitespace()) {
+        start -= chars.next().unwrap().len_utf16();
+    }
+    // Treat punctuation as its own run while keeping contractions, combining
+    // accents and astral text intact. Offsets stay in native UTF-16 code units.
+    let punctuation = |c: char| {
+        (c.is_ascii_punctuation() && c != '_' && c != '\'')
+            || matches!(c, '–' | '—' | '…' | '“' | '”' | '。' | '、' | '，' | '！' | '？')
+    };
+    if let Some(&tail) = chars.peek() {
+        let kind = punctuation(tail);
+        for c in chars.take_while(|&c| !c.is_whitespace() && punctuation(c) == kind) {
+            start -= c.len_utf16();
+        }
+    }
+    (start != end).then_some((start, end))
 }
 
 unsafe extern "system" fn search_host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -121,5 +231,41 @@ unsafe extern "system" fn search_host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
             }
         }
         DefWindowProcW(hwnd, msg, wp, lp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{previous_word_range, search_font_height};
+
+    #[test]
+    fn segoe_height_tracks_monitor_scale() {
+        assert_eq!([96, 120, 144, 192].map(search_font_height), [-13, -16, -20, -26]);
+    }
+
+    #[test]
+    fn ctrl_backspace_uses_utf16_caret_and_preserves_suffix() {
+        let text: Vec<u16> = "élan,世界\u{2003}cafe\u{301}🙂 tail".encode_utf16().collect();
+        let from = "élan,世界\u{2003}".encode_utf16().count();
+        let to = "élan,世界\u{2003}cafe\u{301}🙂".encode_utf16().count();
+        assert_eq!(previous_word_range(&text, to, to), Some((from, to)));
+        assert_eq!(String::from_utf16(&[&text[..from], &text[to..]].concat()).unwrap(),
+                   "élan,世界\u{2003} tail");
+    }
+
+    #[test]
+    fn ctrl_backspace_skips_spaces_and_keeps_selected_surrogates_whole() {
+        let text: Vec<u16> = "one 🙂 \u{2003}".encode_utf16().collect();
+        assert_eq!(previous_word_range(&text, text.len(), text.len()), Some((4, text.len())));
+        assert_eq!(previous_word_range(&text, 5, 6), Some((4, 6)));
+        assert_eq!(previous_word_range(&text, 6, 5), Some((4, 6)));
+        assert_eq!(previous_word_range(&text, 5, 5), Some((4, 6)));
+        assert_eq!(previous_word_range(&text, 0, 0), None);
+    }
+
+    #[test]
+    fn ctrl_backspace_treats_punctuation_as_a_boundary() {
+        let text: Vec<u16> = "alpha,βeta".encode_utf16().collect();
+        assert_eq!(previous_word_range(&text, text.len(), text.len()), Some((6, text.len())));
     }
 }

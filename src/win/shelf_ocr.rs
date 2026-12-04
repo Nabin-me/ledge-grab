@@ -126,8 +126,23 @@ impl App {
                 let mut title = None;
                 let body = (|| {
                     let f = read_shot(&path).ok_or(ocr::ScanError::Failed)?;
+                    let name_from_top = || {
+                        let top = f.crop(RECT { left: 0, top: 0, right: f.w.min(4000), bottom: f.h.min(1600) });
+                        ocr::words(&top).ok().and_then(|w| store::title(&w))
+                    };
                     if index {
-                        let words = ocr::full_words(&f, || epoch.load(Relaxed) != generation)?;
+                        let words = match ocr::full_words(&f, || epoch.load(Relaxed) != generation) {
+                            Ok(words) => words,
+                            Err(ocr::ScanError::Cancelled) => {
+                                // A Settings change cancels indexing, not the existing
+                                // filename OCR done for newly saved captures.
+                                if named {
+                                    title = name_from_top();
+                                }
+                                return Err(ocr::ScanError::Cancelled);
+                            }
+                            Err(err) => return Err(err),
+                        };
                         if named {
                             // Keep the familiar filename policy; index uses the entire shot.
                             let head = words.chunk_by(|a, b| a.line == b.line)
@@ -138,8 +153,7 @@ impl App {
                         }
                         Ok(Some(crate::search::sanitize(&words)))
                     } else {
-                        let top = f.crop(RECT { left: 0, top: 0, right: f.w.min(4000), bottom: f.h.min(1600) });
-                        title = ocr::words(&top).ok().and_then(|w| store::title(&w));
+                        title = name_from_top();
                         Ok(None)
                     }
                 })();
@@ -153,10 +167,10 @@ impl App {
         let Finished { id, generation, title, body, backfill } = result;
         self.shelf_ocr.active = None;
         self.jobs -= 1;
+        if let Some(t) = title.filter(|_| !n.modal) {
+            self.name(id, &t);
+        }
         if generation == self.shelf_ocr.generation.load(Relaxed) {
-            if let Some(t) = title.filter(|_| !n.modal) {
-                self.name(id, &t);
-            }
             match body {
                 Ok(Some(body)) if self.store.search_enabled => {
                     let blank = body.is_empty();
