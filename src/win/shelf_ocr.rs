@@ -175,6 +175,9 @@ impl App {
                             Err(_) => b.failed += 1,
                         }
                     }
+                    if matches!(stored, Ok(true)) {
+                        n.refresh_search(self);
+                    }
                 }
                 Err(ocr::ScanError::Unavailable) => {
                     self.shelf_ocr.status = "Windows OCR unavailable";

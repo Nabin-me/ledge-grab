@@ -101,6 +101,10 @@ Pictures\Ledge Grab\2026-11-25\Notepad\2026-11-25 14.30.52.017 1.png
 
 Existing files stay in their original locations. In Settings, **Save screenshots without preview** keeps new screenshots off the peek and skips the thumbnail pop-up while keeping the normal save and copy behavior. Use **Hidden** to find or restore them before they age out of history, or open the save folder at any time. This switch does not hide older visible screenshots retroactively or alter video recordings.
 
+**Find a screenshot (Windows):** Open the shelf and click Search or press `Ctrl+F` while the pointer is over it. Search words from the screenshot, not just its filename. `Esc` closes search. Open **Hidden** first to search hidden screenshots. New screenshots are indexed automatically with Windows' offline OCR. Settings → **Index existing shots** scans older shelf items on demand; startup never scans them. Switching **Offline OCR index** off clears the index and stops adding new entries.
+
+The index stores searchable terms locally, not OCR transcripts, coordinates, or search queries. Known secret matches are omitted, but OCR can miss sensitive text. Switching off doesn't redact or delete screenshot files. See [the Windows smoke test](docs/ocr-shelf-search.md).
+
 New shortcuts are active only while the ledge is open and the pointer is over it:
 
 | Shortcut | Action |

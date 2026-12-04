@@ -10,7 +10,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
-use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Controls::{EM_SETSEL, WM_MOUSELEAVE};
+use crate::win::search_edit::SearchEdit;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Result, w};
@@ -24,6 +25,7 @@ const PAD: f32 = 16.0;
 const COLS: usize = 4;
 const ROWS: usize = 3;
 const BAR: f32 = 52.0;
+const SEARCH_TOP: f32 = 40.0;
 const SETTINGS_ROW: f32 = 33.0;
 const DESK_SHIFT: f32 = 480.0;
 const THUMB_CACHE_LIMIT: usize = 48;
@@ -104,6 +106,9 @@ pub enum Btn {
     SaveOnly,
     HideShot,
     OpenFolder,
+    Search,
+    IndexToggle,
+    IndexExisting,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -114,6 +119,7 @@ pub enum Hit {
     Check(i64),
     B(Btn),
 }
+
 
 struct Spot {
     hit: Hit,
@@ -178,6 +184,9 @@ pub struct Notch {
     born: Instant,
     /// Last Sequential Copy state shown.
     queue_ui: Option<crate::QueueView>,
+    search: Option<SearchEdit>,
+    search_query: String,
+    search_failed: bool,
 }
 
 fn groups(st: &Store, v: View) -> Vec<Vec<i64>> {
@@ -258,7 +267,7 @@ pub fn size(g: &Gfx, st: &Store, v: View) -> (f32, f32, f32) {
             (w, PAD + rows * (TILE.1 + GAP) + BAR, 28.0)
         }
         View::Menu => (424.0, PAD * 2.0 + 8.0 * 38.0 + 4.0, 28.0),
-        View::Settings => (400.0, PAD * 2.0 + 11.0 * SETTINGS_ROW + 40.0, 28.0),
+        View::Settings => (400.0, PAD * 2.0 + 12.0 * SETTINGS_ROW + 40.0, 28.0),
         View::Rec => (118.0, 36.0, 16.0),
         View::PdfScroll | View::PdfSaved(..) => (232.0, 40.0, 18.0),
         View::PdfError(..) => (390.0, 68.0, 18.0),
@@ -383,6 +392,9 @@ impl Notch {
                 mouse: (0.0, 0.0),
                 born: Instant::now(),
                 queue_ui: None,
+                search: None,
+                search_query: String::new(),
+                search_failed: false,
             })
         }
     }
@@ -438,6 +450,9 @@ impl Notch {
                 SWP_NOACTIVATE,
             );
         }
+        if let Some(edit) = &self.search {
+            edit.place(r, self.s, PAD, !self.hidden);
+        }
         self.dirty = true;
     }
 
@@ -492,7 +507,13 @@ impl Notch {
             View::Queue if self.queue_ui.is_none() => View::Rest,
             v => v,
         };
-        let (w, h, r) = size(g, st, v);
+        if v != View::Shelf {
+            self.close_search(st);
+        }
+        let (w, mut h, r) = size(g, st, v);
+        if self.search.is_some() && v == View::Shelf {
+            h += SEARCH_TOP;
+        }
         let same = std::mem::discriminant(&v) == std::mem::discriminant(&self.view)
             && !matches!(v, View::Flash(_) | View::Count(_));
         if !same {
@@ -524,6 +545,103 @@ impl Notch {
         crate::set_notch_hook(self.expanded());
         self.place();
         self.sync_auto_close();
+    }
+
+    pub fn close_search(&mut self, st: &Store) -> bool {
+        if let Some(edit) = self.search.take() {
+            edit.close();
+            st.clear_search();
+            self.search_query.clear();
+            self.search_failed = false;
+            return true;
+        }
+        false
+    }
+
+    fn open_search(&mut self, app: &mut App) {
+        if self.view != View::Shelf || !app.store.search_enabled {
+            return;
+        }
+        if self.search.is_none() {
+            match SearchEdit::new(self.sensor, app.store.filter == Filter::Hidden) {
+                Ok(edit) => self.search = Some(edit),
+                Err(_) => {
+                    self.fail();
+                    return;
+                }
+            }
+            if app.store.filter != Filter::Hidden {
+                app.store.filter = Filter::All;
+            }
+            self.sel.clear();
+            self.more = false;
+            self.scroll.jump(0.0);
+            self.show(&app.g, &app.store, View::Shelf);
+        }
+        if let Some(edit) = &self.search {
+            edit.focus();
+        }
+        self.sync_auto_close();
+    }
+
+    fn search_focused(&self) -> bool {
+        self.search.as_ref().is_some_and(|edit| unsafe {
+            GetForegroundWindow() == edit.host && GetFocus() == edit.edit
+        })
+    }
+
+    pub fn search_key(&self, msg: &MSG) -> bool {
+        let Some(edit) = self.search.as_ref().filter(|s| s.edit == msg.hwnd) else { return false };
+        unsafe {
+            match VIRTUAL_KEY(msg.wParam.0 as u16) {
+                VK_ESCAPE => {
+                    let _ = PostMessageW(Some(self.sensor), crate::WM_SEARCH_EDIT, WPARAM(1), LPARAM(edit.host.0 as isize));
+                    true
+                }
+                VK_F if GetKeyState(VK_CONTROL.0 as i32) < 0 => {
+                    SendMessageW(edit.edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    pub fn search_message(&mut self, app: &mut App, action: usize, host: HWND) {
+        let Some(edit) = self.search.as_ref().filter(|s| s.host == host) else { return };
+        match action {
+            0 => {
+                let query = edit.query();
+                if self.search_query != query {
+                    self.search_query = query;
+                    self.sel.clear();
+                    self.more = false;
+                    self.scroll.jump(0.0);
+                    self.refresh_search(app);
+                    // Empty queries also resize back to the normal shelf contents.
+                    if self.search_query.is_empty() {
+                        app.store.clear_search();
+                        self.refresh(&app.g, &app.store);
+                    }
+                }
+            }
+            1 => {
+                self.close_search(&app.store);
+                self.sel.clear();
+                self.scroll.jump(0.0);
+                self.show(&app.g, &app.store, View::Shelf);
+            }
+            _ => self.sync_auto_close(),
+        }
+    }
+
+    pub fn refresh_search(&mut self, app: &App) {
+        if self.search.is_some() && !self.search_query.is_empty() {
+            self.search_failed = app.store.search_shelf(&self.search_query).is_err();
+            let hits = app.store.shelf();
+            self.sel.retain(|id| hits.iter().any(|g| g.contains(id)));
+            self.refresh(&app.g, &app.store);
+        }
     }
 
     pub fn refresh(&mut self, g: &Gfx, st: &Store) {
@@ -673,7 +791,7 @@ impl Notch {
                 st.shelf().into_iter().enumerate().skip(first_row * COLS).take((ROWS + 3) * COLS)
                     .map(|(i, group)| (group[0], R::new(
                         PAD + (i % COLS) as f32 * (TILE.0 + GAP),
-                        PAD + (i / COLS) as f32 * (TILE.1 + GAP) - scroll,
+                        PAD + self.search_top() + (i / COLS) as f32 * (TILE.1 + GAP) - scroll,
                         TILE.0, TILE.1)))
                     .collect()
             }
@@ -681,8 +799,13 @@ impl Notch {
         }
     }
 
-    fn shelf_clip(h: f32, w: f32) -> R {
-        R::new(0.0, 8.0, w, h - BAR - 8.0)
+    fn search_top(&self) -> f32 {
+        if self.search.is_some() { SEARCH_TOP } else { 0.0 }
+    }
+
+    fn shelf_clip(&self, h: f32, w: f32) -> R {
+        let top = 8.0 + self.search_top();
+        R::new(0.0, top, w, (h - BAR - top).max(0.0))
     }
 
     fn actions(&self, g: &Gfx, st: &Store) -> Vec<(Btn, &'static str, f32)> {
@@ -769,6 +892,9 @@ impl Notch {
                 } else {
                     b(&mut v, Btn::Capture, R::new(w - PAD - 78.0, y, 36.0, 32.0));
                     b(&mut v, Btn::Settings, R::new(w - PAD - 120.0, y, 36.0, 32.0));
+                    if st.search_enabled {
+                        b(&mut v, Btn::Search, R::new(w - PAD - 162.0, y, 36.0, 32.0));
+                    }
                     let mut x = PAD;
                     if !self.sel.is_empty() {
                         for k in [Btn::Copy, Btn::Pin, Btn::HideShot, Btn::Delete, Btn::More] {
@@ -793,7 +919,7 @@ impl Notch {
                     }
                 }
                 let apps = st.filter == Filter::Apps;
-                let clip = Self::shelf_clip(h, w);
+                let clip = self.shelf_clip(h, w);
                 for (id, r) in self.tile_rects(st, view, now) {
                     if r.y + r.h > clip.y && r.y < clip.y + clip.h {
                         if apps {
@@ -826,6 +952,10 @@ impl Notch {
                 b(&mut v, Btn::History, R::new(right - 48.0, row(8), 48.0, 30.0));
                 b(&mut v, Btn::Login, R::new(right - 48.0, row(9), 48.0, 30.0));
                 b(&mut v, Btn::SaveOnly, R::new(right - 48.0, row(10), 48.0, 30.0));
+                b(&mut v, Btn::IndexToggle, R::new(right - 48.0, row(11), 48.0, 30.0));
+                if st.search_enabled {
+                    b(&mut v, Btn::IndexExisting, R::new(right - 190.0, row(11), 134.0, 30.0));
+                }
                 let fy = h - PAD - 32.0;
                 b(&mut v, Btn::Close, R::new(PAD, fy, 36.0, 32.0));
                 b(&mut v, Btn::Quit, R::new(right - 68.0, fy, 68.0, 32.0));
@@ -849,7 +979,7 @@ impl Notch {
 
     fn drop_at(&self, st: &Store) -> Option<Drop> {
         let d = self.drag.as_ref()?;
-        if self.view == View::Shelf && st.filter == Filter::Apps {
+        if self.view == View::Shelf && (st.filter == Filter::Apps || self.search.is_some()) {
             return None;
         }
         let (x, y) = self.mouse;
@@ -1151,7 +1281,7 @@ impl Notch {
                 self.drag_layer(c, app, v, now, extra, live);
             }
             View::Shelf => {
-                let clip = Self::shelf_clip(h, w);
+                let clip = self.shelf_clip(h, w);
                 c.clip(clip, || {
                     let app_folders = app.store.filter == Filter::Apps;
                     let rects = self.tile_rects(&app.store, v, now);
@@ -1166,11 +1296,16 @@ impl Notch {
                         }
                     } else {
                         if rects.is_empty() {
-                            let label = match app.store.filter {
-                                Filter::App(_) => "No visible captures in this folder",
-                                Filter::Hidden => "No hidden screenshots",
-                                Filter::Clips => "No clips yet",
-                                _ => "No visible captures yet",
+                            let label = if self.search_failed { "Search unavailable" }
+                            else if self.search.is_some() && !self.search_query.trim().is_empty() {
+                                "No matching screenshots"
+                            } else {
+                                match app.store.filter {
+                                    Filter::App(_) => "No visible captures in this folder",
+                                    Filter::Hidden => "No hidden screenshots",
+                                    Filter::Clips => "No clips yet",
+                                    _ => "No visible captures yet",
+                                }
                             };
                             c.text(label, clip, 14.0, DIM, 1.0, Align::Center);
                         }
@@ -1191,6 +1326,7 @@ impl Notch {
                 round(Btn::Settings, glyph::GEAR, INK);
                 round(Btn::Capture, glyph::ADD, INK);
                 round(Btn::Close, glyph::UP, INK);
+                round(Btn::Search, if self.search.is_some() { glyph::CLOSE } else { 0xE721 }, INK);
                 if live {
                     let pinned = self.sel.iter().all(|i| app.store.get(*i).is_some_and(|i| i.pinned));
                     round(Btn::Copy, glyph::COPY, INK);
@@ -1297,7 +1433,20 @@ impl Notch {
                         }
                     }
                 }
-                for (b, on) in [(Btn::History, s.history), (Btn::Login, app.login), (Btn::SaveOnly, s.save_only)] {
+                if let Some(r) = at(Btn::IndexToggle) {
+                    let x = PAD + 6.0;
+                    let label = "Offline OCR index";
+                    c.text(label, R::new(x, r.y - 2.0, 155.0, 18.0), 13.0, INK, 1.0, Align::Left);
+                    let status = app.ocr_status();
+                    if !status.is_empty() || app.store.search_enabled {
+                        let status = if status.is_empty() { "Switch off to clear".into() } else { status };
+                        let limit = if app.store.search_enabled { 150.0 } else { 250.0 };
+                        c.text(&fitted(&app.g, &status, 10.0, limit), R::new(x, r.y + 15.0, limit, 14.0), 10.0, DIM, 1.0, Align::Left);
+                    }
+                }
+                pill(Btn::IndexExisting, if app.ocr_backfilling() { "Indexing…" } else { "Index existing shots" }, INK);
+                for (b, on) in [(Btn::History, s.history), (Btn::Login, app.login), (Btn::SaveOnly, s.save_only),
+                    (Btn::IndexToggle, app.store.search_enabled)] {
                     let Some(r) = at(b) else { continue };
                     let t = R::new(r.x, r.y + 2.0, 46.0, 26.0);
                     c.fill(t, 13.0, if on { INK } else { PILL_HOVER }, 1.0);
@@ -1493,7 +1642,7 @@ impl Notch {
 
     /// True when the notch should consume this keyboard shortcut instead of passing it behind.
     pub fn wants_key(&self, app: &App, mods: u32, vk: u32) -> bool {
-        if !self.expanded() || mods & (MOD_ALT.0 | MOD_WIN.0) != 0 {
+        if !self.expanded() || self.search_focused() || mods & (MOD_ALT.0 | MOD_WIN.0) != 0 {
             return false;
         }
         let ctrl = mods & MOD_CONTROL.0 != 0;
@@ -1501,6 +1650,7 @@ impl Notch {
         let key = VIRTUAL_KEY(vk as u16);
         match (ctrl, shift, key) {
             (false, false, VK_ESCAPE) => true,
+            (true, false, VK_F) => self.view == View::Shelf && app.store.search_enabled,
             (true, false, VK_A) => match self.view {
                 View::Peek => app.store.has(|i| !i.hidden),
                 View::Shelf => app.store.filter != Filter::Apps && !app.store.shelf().is_empty(),
@@ -1535,6 +1685,7 @@ impl Notch {
             return;
         }
         match (ctrl, key) {
+            (true, VK_F) => self.open_search(app),
             (true, VK_1) => self.switch_shelf(app, Filter::All),
             (true, VK_2) => self.switch_shelf(app, Filter::Clips),
             (true, VK_3) => self.switch_shelf(app, Filter::Apps),
@@ -1583,7 +1734,9 @@ impl Notch {
             (false, VK_P) => self.button(app, Btn::Pin),
             (false, VK_Q) => self.button(app, Btn::Queue),
             (false, VK_ESCAPE) => {
-                if self.more {
+                if self.search.is_some() {
+                    self.button(app, Btn::Search);
+                } else if self.more {
                     self.more = false;
                 } else if !self.sel.is_empty() {
                     self.sel.clear();
@@ -1683,6 +1836,7 @@ impl Notch {
         !self.hidden
             && self.expanded()
             && !self.in_island()
+            && !self.search_focused()
             && self.press.is_none()
             && self.drag.is_none()
             && !self.modal
@@ -1972,6 +2126,7 @@ impl Notch {
     }
 
     fn switch_shelf(&mut self, app: &mut App, filter: Filter) {
+        self.close_search(&app.store);
         app.store.filter = filter;
         self.sel.clear();
         self.more = false;
@@ -1982,13 +2137,24 @@ impl Notch {
     fn button(&mut self, app: &mut App, b: Btn) {
         match b {
             Btn::Capture => self.show(&app.g, &app.store, View::Menu),
-            Btn::Open => {
-                let filter = if !app.store.has(|i| !i.hidden) && app.store.has(|i| i.hidden) {
-                    Filter::Hidden
+            Btn::Open => self.switch_shelf(app, Filter::All),
+            Btn::Search => {
+                if self.search.is_some() {
+                    self.close_search(&app.store);
+                    self.sel.clear();
+                    self.scroll.jump(0.0);
+                    self.show(&app.g, &app.store, View::Shelf);
                 } else {
-                    Filter::All
-                };
-                self.switch_shelf(app, filter);
+                    self.open_search(app);
+                }
+            }
+            Btn::IndexToggle => {
+                app.configure_ocr_index(!app.store.search_enabled);
+                self.repaint();
+            }
+            Btn::IndexExisting => {
+                app.start_ocr_backfill();
+                self.repaint();
             }
             Btn::OpenFolder => {
                 let folder = &app.store.settings.folder;

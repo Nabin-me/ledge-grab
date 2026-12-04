@@ -1,4 +1,5 @@
 //! The Windows app: Win32 message loop, Direct2D ledge, hooks and capture.
+pub(crate) mod search_edit;
 mod shelf_ocr;
 #[path = "../capture.rs"]
 pub mod capture;
@@ -54,6 +55,7 @@ pub const WM_RUN: u32 = WM_APP + 2;
 const WM_WORK: u32 = WM_APP + 3;
 const WM_KEY: u32 = WM_APP + 4;
 pub const WM_PICK_FOLDER: u32 = WM_APP + 5;
+pub const WM_SEARCH_EDIT: u32 = WM_APP + 10;
 const WM_PASTED: u32 = WM_APP + 6;
 const WM_NOTCH_KEY: u32 = WM_APP + 7;
 /// A Sequential Copy step to run outside WM_RENDERFORMAT; wparam is a `Then`.
@@ -1243,11 +1245,16 @@ pub extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, l: LPARAM) -> LRES
         return fallback();
     }
     match msg {
-        WM_HOTKEY => match wp.0 {
-            1 => a.start(n, Mode::Region),
-            2 => a.start(n, Mode::Screen),
-            4 => a.start(n, Mode::Clip),
-            _ => a.front_window(n),
+        WM_HOTKEY => {
+            if n.close_search(&a.store) {
+                n.show(&a.g, &a.store, View::Shelf);
+            }
+            match wp.0 {
+                1 => a.start(n, Mode::Region),
+                2 => a.start(n, Mode::Screen),
+                4 => a.start(n, Mode::Clip),
+                _ => a.front_window(n),
+            }
         },
         WM_RUN => {
             if let Some(m) = Mode::ALL.get(wp.0) {
@@ -1365,6 +1372,7 @@ pub extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, l: LPARAM) -> LRES
             }
         }
         WM_NOTCH_KEY => n.key(a, wp.0 as u32, l.0 as u32),
+        WM_SEARCH_EDIT => n.search_message(a, wp.0, HWND(l.0 as *mut _)),
         // A paste key was seen; the swap waits for the target's read.
         WM_PASTED => n.repaint(),
         WM_QUEUE_STEP => a.queue_step(n, code_then(wp.0)),
@@ -1730,8 +1738,12 @@ pub fn run() {
                     }
                     return;
                 }
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+                // Normal Windows text editing; no search text enters a keyboard hook.
+                let handled = msg.message == WM_KEYDOWN && (&*np).search_key(&msg);
+                if !handled {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
                 if input_start.elapsed() >= INPUT_SLICE {
                     drained = false;
                     break;
