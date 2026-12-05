@@ -68,6 +68,13 @@ pub fn read_and_remove(path: &Path) -> io::Result<Vec<u8>> {
 const REQUEST_ROOT: &str = "/org/freedesktop/portal/desktop/request/";
 const MAX_EARLY: usize = 8;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Bind<T> {
+    Waiting,
+    Response(T),
+    CloseLate,
+}
+
 pub struct Request<T> {
     predicted: String,
     bound: Option<String>,
@@ -102,9 +109,15 @@ impl<T> Request<T> {
         self.bound.as_deref().unwrap_or(&self.predicted)
     }
 
-    pub fn bind(&mut self, path: &str) -> Result<Option<T>, ()> {
+    pub fn bind(&mut self, path: &str) -> Result<Bind<T>, ()> {
         if self.finished {
-            return Ok(None);
+            // An early Close on the predicted path may have missed the object
+            // even when the method eventually returns that very same path.
+            if self.bound.is_none() && self.own_handle(path) {
+                self.bound = Some(path.to_owned());
+                return Ok(Bind::CloseLate);
+            }
+            return Ok(Bind::Waiting);
         }
         if !self.own_handle(path) {
             return Err(());
@@ -117,7 +130,7 @@ impl<T> Request<T> {
         };
         self.predicted_response = None;
         self.other_early.clear();
-        Ok(response)
+        Ok(response.map_or(Bind::Waiting, Bind::Response))
     }
 
     pub fn reply(&mut self, path: &str, result: T) -> Option<T> {
@@ -156,16 +169,17 @@ mod tests {
         let mut first = Request::<u32>::new("1_7".into(), "first");
         let first_handle = first.handle().to_owned();
         let actual = format!("{REQUEST_ROOT}legacy_handle");
-        assert_eq!(first.bind(&actual), Ok(None));
+        assert_eq!(first.bind(&actual), Ok(Bind::Waiting));
         assert_eq!(first.handle(), actual);
         assert!(first.finish()); // deadline wins
+        assert_eq!(first.bind(&actual), Ok(Bind::Waiting)); // already bound and closed
         assert_eq!(first.reply(&actual, 1), None);
         assert!(!first.finish()); // a late callback cannot finish twice
 
         let mut retry = Request::new("1_7".into(), "retry");
         let retry_handle = retry.handle().to_owned();
         assert_ne!(first_handle, retry_handle);
-        assert_eq!(retry.bind(&retry_handle), Ok(None));
+        assert_eq!(retry.bind(&retry_handle), Ok(Bind::Waiting));
         assert_eq!(retry.reply(&actual, 1), None);
         assert_eq!(retry.reply(&retry_handle, 2), Some(2));
         assert!(retry.finish());
@@ -178,14 +192,14 @@ mod tests {
         let actual = format!("{REQUEST_ROOT}1_7/actual");
         assert_eq!(request.reply(&predicted, 1), None);
         assert_eq!(request.reply(&actual, 2), None);
-        assert_eq!(request.bind(&actual), Ok(Some(2)));
+        assert_eq!(request.bind(&actual), Ok(Bind::Response(2)));
         assert!(request.finish());
         assert_eq!(request.reply(&predicted, 3), None);
 
         let mut request = Request::new("1_7".into(), "fast");
         let handle = request.handle().to_owned();
         assert_eq!(request.reply(&handle, 4), None);
-        assert_eq!(request.bind(&handle), Ok(Some(4)));
+        assert_eq!(request.bind(&handle), Ok(Bind::Response(4)));
     }
 
     #[test]
@@ -198,14 +212,20 @@ mod tests {
     }
 
     #[test]
-    fn timeout_before_method_reply_does_not_accept_a_buffered_or_late_signal() {
-        let mut request = Request::new("1_7".into(), "guess");
-        let path = request.handle().to_owned();
-        assert_eq!(request.reply(&path, 1), None);
-        assert!(request.finish());
-        assert_eq!(request.bind(&path), Ok(None));
-        assert_eq!(request.reply(&path, 2), None);
-        assert!(!request.finish());
+    fn timeout_closes_late_owned_handle_without_redelivering() {
+        for suffix in ["1_7/guess", "1_7/alternate", "legacy"] {
+            let mut request = Request::new("1_7".into(), "guess");
+            let predicted = request.handle().to_owned();
+            assert_eq!(request.reply(&predicted, 1), None);
+            assert!(request.finish());
+            assert_eq!(request.bind(&format!("{REQUEST_ROOT}1_8/foreign")), Ok(Bind::Waiting));
+            assert_eq!(request.bind("/outside"), Ok(Bind::Waiting));
+            let actual = format!("{REQUEST_ROOT}{suffix}");
+            assert_eq!(request.bind(&actual), Ok(Bind::CloseLate));
+            assert_eq!(request.bind(&actual), Ok(Bind::Waiting));
+            assert_eq!(request.reply(&actual, 2), None);
+            assert!(!request.finish());
+        }
     }
 
     #[test]

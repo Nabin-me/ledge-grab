@@ -1,5 +1,5 @@
 //! Screenshot portal. A method reply opens a request; only Response completes it.
-use super::capture_lifecycle::{Request, portal_token};
+use super::capture_lifecycle::{Bind, Request, portal_token};
 use gtk4::gio;
 use gio::glib::{self, variant::{ObjectPath, ToVariant}};
 use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
@@ -45,14 +45,18 @@ impl Capture {
             timer.remove();
         }
         if let Some(path) = path {
-            self.conn.call(
-                Some(&self.service), &path, REQUEST, "Close", None, None,
-                gio::DBusCallFlags::NO_AUTO_START, 2_000, gio::Cancellable::NONE, |_| {},
-            );
+            self.close(&path);
         }
         if let Some(done) = done {
             done(result);
         }
+    }
+
+    fn close(&self, path: &str) {
+        self.conn.call(
+            Some(&self.service), path, REQUEST, "Close", None, None,
+            gio::DBusCallFlags::NO_AUTO_START, 2_000, gio::Cancellable::NONE, |_| {},
+        );
     }
 
     fn deliver(&self, reply: glib::Variant) {
@@ -128,8 +132,9 @@ fn start(conn: &gio::DBusConnection, service: &str, deadline: Duration, done: Do
             };
             let bound = attempt.pending.borrow_mut().request.bind(path.as_str());
             match bound {
-                Ok(Some(response)) => attempt.deliver(response),
-                Ok(None) => {}
+                Ok(Bind::Response(response)) => attempt.deliver(response),
+                Ok(Bind::Waiting) => {}
+                Ok(Bind::CloseLate) => attempt.close(path.as_str()),
                 Err(()) => attempt.finish(Err("Screenshot portal returned an unrelated request handle".into()), true),
             }
         },
