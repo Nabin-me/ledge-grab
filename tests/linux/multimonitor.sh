@@ -92,6 +92,60 @@ region seam-b-to-a $BX $BY $AX $AY
 else
 region region-b-to-a $((PX+PW*3/4)) $((PY+PH*3/4)) $((PX+PW/3)) $((PY+PH/3))
 fi
+# The multi-window picker closes all siblings but calls the ledge restore once.
+count() { grep -c -- "$1" "$OUT/app.log" || true; }
+wait_next() {
+  local pattern=$1 old=$2
+  for _ in $(seq 1 80); do
+    [ "$(count "$pattern")" -gt "$old" ] && return 0
+    sleep 0.1
+  done
+  return 1
+}
+cancel_picker() { # key, monitor point (focus a specific picker window, not a click)
+  local key=$1 x=$2 y=$3 saves opens cancels busy windows pngs
+  saves=$(count "^captured "); opens=$(count "region picker open")
+  pngs=$(find "$OUT/pics" -type f -name "*.png" | wc -l)
+  cancels=$(count "^region canceled"); busy=$(count "^capture already under way")
+  "$BIN" --region
+  wait_next "region picker open" "$opens" || { res "FAIL $key: picker did not open"; return; }
+  sleep 0.3
+  windows=$(ctl eval "global.get_window_actors().filter(a => a.meta_window.get_title() === \"Ledge Grab region\").length")
+  if [ "$SESSION" = wayland ]; then
+    [ "$windows" = 2 ] || res "FAIL $key: expected two picker windows, found $windows"
+  fi
+  "$BIN" --region
+  wait_next "^capture already under way" "$busy" || res "FAIL $key: second trigger bypassed the busy guard"
+  sleep 0.3
+  if [ "$(ctl eval "const w = global.get_window_actors().map(a => a.meta_window).find(w => {const r=w.get_frame_rect(); return w.get_title() === \"Ledge Grab region\" && $x >= r.x && $x < r.x+r.width && $y >= r.y && $y < r.y+r.height}); if(w) w.activate(global.get_current_time()); !!w")" != True ]; then
+    res "FAIL $key: no picker at the requested monitor"
+  fi
+  if [ "$key" = Escape ]; then
+    ctl key Escape
+  else
+    ctl eval "K.notify_keyval(Clutter.CURRENT_TIME, Clutter.KEY_Alt_L, Clutter.KeyState.PRESSED); try { K.notify_keyval(Clutter.CURRENT_TIME, Clutter.KEY_F4, Clutter.KeyState.PRESSED); K.notify_keyval(Clutter.CURRENT_TIME, Clutter.KEY_F4, Clutter.KeyState.RELEASED); } finally { K.notify_keyval(Clutter.CURRENT_TIME, Clutter.KEY_Alt_L, Clutter.KeyState.RELEASED); } 1" >/dev/null
+  fi
+  wait_next "^region canceled" "$cancels" || { res "FAIL $key: no cancel callback"; return; }
+  sleep 0.3
+  if [ "$(count "^region canceled")" = "$((cancels+1))" ] &&
+     [ "$(count "^captured ")" = "$saves" ] &&
+     [ "$(find "$OUT/pics" -type f -name "*.png" | wc -l)" = "$pngs" ] &&
+     [ -n "$(ctl rect "Ledge Grab")" ] &&
+     [ "$(ctl eval "global.get_window_actors().filter(a => a.meta_window.get_title() === \"Ledge Grab region\").length")" = 0 ]; then
+    res "PASS $key: one cancel, no capture, both picker and ledge restored"
+  else
+    res "FAIL $key: extra cancel, unexpected capture, or incorrect window state"
+  fi
+}
+cancel_picker Escape $((PX+PW/2)) $((PY+PH/2))
+cancel_picker Alt+F4 $((SX+SW/2)) $((SY+SH/2))
+saves=$(count "^captured ")
+"$BIN" --screen
+if wait_next "^captured " "$saves" && [ "$(count "^captured ")" = "$((saves+1))" ]; then
+  res "PASS capture works after picker cancellation"
+else
+  res "FAIL capture did not recover after picker cancellation"
+fi
 grep -E "screen:|region |captured" "$OUT/app.log" | sed "s/^/  log: /"
 exit $fails
 '

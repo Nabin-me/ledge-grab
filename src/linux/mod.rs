@@ -2,9 +2,11 @@
 mod app;
 mod canvas;
 mod capture;
+mod capture_lifecycle;
 mod clip;
 mod ledge;
 mod picker;
+mod portal;
 
 pub fn run() {
     app::run();
