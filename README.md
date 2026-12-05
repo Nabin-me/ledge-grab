@@ -93,6 +93,8 @@ Press `B` and Ledge Grab automatically outlines emails, card numbers, phone numb
 | **Hide / Show** | Select a screenshot in the shelf and use Hide. In Hidden, select a screenshot and use Show to restore its normal visibility. Neither action moves or deletes a file. |
 | **Ledge shortcuts** | While the ledge is open: `Ctrl`+`A` select all, `Shift`+Click range select, `Ctrl`+`C` copy selected, `Del` delete selected, `P` pin/unpin, `Ctrl`+`D` deselect, `Ctrl`+`,` settings, `Esc` back/close. |
 
+**Merge as PDF** puts the earliest selected screenshot on page one. To start with the most recent capture, choose **Settings → PDF page order → Newest first**. Ledge Grab remembers your choice. Screenshots keep their original resolution and colors, and you can keep using the ledge while the PDF is compressed.
+
 Shots roll off the ledge after seven days unless pinned. The files stay in your save folder. New captures are saved by local calendar day, then source app, for example:
 
 ```text
@@ -190,10 +192,14 @@ To build the Windows Setup installer (`Inno Setup 6`), portable ZIP, and checksu
 | `src/store.rs` | Plain PNG files on disk indexed by bundled SQLite (`rusqlite`). |
 | `src/clip.rs` | Lazy-rendered clipboard formats, clipboard watcher, Recycle Bin, and native OLE drag-out. |
 | `src/scroll.rs` | Automated wheel scrolling, row-profile alignment, and seamless vertical stitching. |
-| `src/pdf.rs` | Zero-recompression PNG-to-PDF merger using `pdf-writer`. |
+| `src/pdf.rs` | Lossless screenshot compression and PDF page layout for merged and scrolling captures. |
 | `src/ocr.rs` | Offline word-level text recognition via `Windows.Media.Ocr`. Nothing ever leaves your machine. |
 
 `cargo test` runs unit tests covering scrolling stitch alignment, irreversible redaction, secret detection, clip fitting, and lossless PDF merging. `tests/drive.py` drives an isolated `LEDGE_GRAB_TEST` instance via posted messages.
+
+To benchmark compression on a PDF from the previous screenshot exporter, run `python tests/benchmark_pdf.py "original.pdf"` with PyMuPDF and Cargo installed. To time five exports in oldest-first order on a newest-first PDF, add `--production-only --reverse --repeat 5`. The benchmark reports the median export time and checks every embedded pixel and page render after each run.
+
+On a 24-page Windows screenshot compilation, the original PDF was 22,176,666 bytes. Trying every encoding at maximum effort took 51.95 seconds and produced a 6,168,871-byte PDF. Sampling rows to choose the encoding produced the identical file in a median of 1.65 seconds across five exports on a Core i7-12700H (range 1.56–1.93 seconds). All 88,030,296 pixels matched the original. The timing covers reading the screenshots and building the PDF in memory.
 
 </details>
 

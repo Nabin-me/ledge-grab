@@ -4,7 +4,7 @@ use crate::capture::{Frame, Monitor, cursor, monitors};
 use crate::gfx::*;
 use crate::overlay::Mode;
 use crate::pointer_timing::{CLOSE_MS, Dwell, OPEN_MS, PANEL_CLOSE_MS, Wake, in_hover_zone};
-use crate::store::{Filter, Kind, Store};
+use crate::store::{Filter, Kind, PdfOrder, Store};
 use crate::{App, T_DWELL, T_FLASH, T_LEAVE, WM_DRAG_OUT, testing};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -102,6 +102,7 @@ pub enum Btn {
     History,
     Login,
     SaveOnly,
+    PdfOrder(PdfOrder),
     HideShot,
     OpenFolder,
 }
@@ -258,7 +259,7 @@ pub fn size(g: &Gfx, st: &Store, v: View) -> (f32, f32, f32) {
             (w, PAD + rows * (TILE.1 + GAP) + BAR, 28.0)
         }
         View::Menu => (424.0, PAD * 2.0 + 8.0 * 38.0 + 4.0, 28.0),
-        View::Settings => (400.0, PAD * 2.0 + 11.0 * SETTINGS_ROW + 40.0, 28.0),
+        View::Settings => (400.0, PAD * 2.0 + 12.0 * SETTINGS_ROW + 40.0, 28.0),
         View::Rec => (118.0, 36.0, 16.0),
         View::PdfScroll | View::PdfSaved(_, None) => (232.0, 40.0, 18.0),
         View::PdfSaved(_, Some(..)) => (430.0, 78.0, 18.0),
@@ -830,6 +831,8 @@ impl Notch {
                 b(&mut v, Btn::History, R::new(right - 48.0, row(8), 48.0, 30.0));
                 b(&mut v, Btn::Login, R::new(right - 48.0, row(9), 48.0, 30.0));
                 b(&mut v, Btn::SaveOnly, R::new(right - 48.0, row(10), 48.0, 30.0));
+                b(&mut v, Btn::PdfOrder(PdfOrder::OldestFirst), R::new(right - 178.0, row(11), 86.0, 30.0));
+                b(&mut v, Btn::PdfOrder(PdfOrder::NewestFirst), R::new(right - 86.0, row(11), 86.0, 30.0));
                 let fy = h - PAD - 32.0;
                 b(&mut v, Btn::Close, R::new(PAD, fy, 36.0, 32.0));
                 b(&mut v, Btn::Quit, R::new(right - 68.0, fy, 68.0, 32.0));
@@ -1277,6 +1280,7 @@ impl Notch {
                     "Copied images",
                     "Launch at login",
                     "Save screenshots without preview",
+                    "PDF page order",
                 ];
                 for (n, t) in rows.iter().enumerate() {
                     let y = PAD + n as f32 * SETTINGS_ROW;
@@ -1317,6 +1321,17 @@ impl Notch {
                     let t = R::new(r.x, r.y + 2.0, 46.0, 26.0);
                     c.fill(t, 13.0, if on { INK } else { PILL_HOVER }, 1.0);
                     c.circle(if on { t.x + 33.0 } else { t.x + 13.0 }, t.cy(), 9.5, if on { BLACK } else { DIM }, 1.0);
+                }
+                for (order, label) in [(PdfOrder::OldestFirst, "Oldest first"), (PdfOrder::NewestFirst, "Newest first")] {
+                    let b = Btn::PdfOrder(order);
+                    if order == s.pdf_order {
+                        if let Some(r) = at(b) {
+                            c.fill(r, r.h / 2.0, INK, 1.0);
+                            c.text(label, r, 13.0, BLACK, 1.0, Align::Center);
+                        }
+                    } else {
+                        pill(b, label, INK);
+                    }
                 }
                 round(Btn::Close, glyph::BACK, INK);
                 if let Some(r) = at(Btn::Close) {
@@ -2056,12 +2071,14 @@ impl Notch {
                 std::thread::spawn(move || crate::clip::recycle(&files));
             }
             Btn::Merge => {
-                let ids = std::mem::take(&mut self.sel);
                 self.more = false;
-                if let Some(id) = app.merge(&ids) {
-                    self.scroll.go(0.0, 0.35, Curve::Emphasized);
-                    self.refresh(&app.g, &app.store);
-                    self.mark_copied(id);
+                match app.merge(&self.sel) {
+                    Ok(()) => {
+                        self.sel.clear();
+                        self.scroll.go(0.0, 0.35, Curve::Emphasized);
+                        self.refresh(&app.g, &app.store);
+                    }
+                    Err(hint) => self.notice(&app.g, &app.store, "Could not start the PDF", hint),
                 }
             }
             Btn::Backdrop => {
@@ -2166,6 +2183,10 @@ impl Notch {
             }
             Btn::History => {
                 app.store.settings.history = !app.store.settings.history;
+                app.store.save_settings();
+            }
+            Btn::PdfOrder(order) => {
+                app.store.settings.pdf_order = order;
                 app.store.save_settings();
             }
             Btn::Login => {

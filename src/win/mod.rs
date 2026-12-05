@@ -92,6 +92,7 @@ enum Work {
     Name(i64, String),
     Clip(Option<rec::Clip>),
     Gif(Option<(PathBuf, i64)>),
+    MergedPdf(Result<(PathBuf, Frame, String), &'static str>),
     ScrollPdf(Result<(PathBuf, Frame, String, scroll_pdf::End), (&'static str, &'static str)>),
     Failed,
 }
@@ -114,6 +115,8 @@ pub struct App {
     floats: Vec<Float>,
     /// Background jobs the notch shows as one moving line.
     pub jobs: usize,
+    /// Clipboard sequence at the start of the active screenshot PDF export.
+    merge_clipboard: Option<u32>,
     /// Last picture another app copied.
     seen: u64,
     quitting: bool,
@@ -396,19 +399,29 @@ impl App {
         Some(self.store.get(id)?.path.clone())
     }
 
-    pub fn merge(&mut self, ids: &[i64]) -> Option<i64> {
-        let items: Vec<_> = ids.iter().filter_map(|i| self.store.get(*i)).collect();
-        let files: Vec<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
-        let first_app = items.first()?.export_app();
+    pub fn merge(&mut self, ids: &[i64]) -> Result<(), &'static str> {
+        if self.merge_clipboard.is_some() {
+            return Err("Another PDF is being saved. Try again when it finishes.");
+        }
+        let items = self.store.pdf_items(ids).ok_or("Select screenshots that are still on the shelf.")?;
+        let first = items.first().ok_or("Select at least one screenshot.")?;
+        let first_app = first.export_app();
         let app = if items.iter().all(|i| i.export_app() == first_app) { first_app } else { "Mixed apps" }.to_owned();
-        let bytes = pdf::merge(&files)?;
-        let thumb = self.store.thumb(*ids.first()?)?;
-        let path = self.store.new_path("pdf", &app).ok()?;
-        store::write_file(&path, &bytes).ok()?;
-        let id = self.store.add(&path, Kind::Pdf, &thumb, &app, 0).ok()?;
-        // The PDF exists either way; the shelf shows whether it reached the clipboard.
-        let _ = self.copy(&[id]);
-        Some(id)
+        let thumb = self.store.thumb(first.id).ok_or("Could not read the first screenshot's thumbnail.")?;
+        // Keep handles to the selected captures while OCR may be renaming them.
+        let files: Vec<_> = items.iter().map(|i| std::fs::File::open(&i.path))
+            .collect::<std::io::Result<_>>().map_err(|_| "Check that every selected screenshot has finished saving and still exists.")?;
+        let path = self.store.new_path("pdf", &app).map_err(|_| "Check the save folder and its permissions.")?;
+        let main = self.main.0 as isize;
+        self.merge_clipboard = Some(unsafe { GetClipboardSequenceNumber() });
+        self.jobs += 1;
+        std::thread::spawn(move || {
+            let result = pdf::merge_open(files).ok_or("Could not read one of the selected screenshots.")
+                .and_then(|pdf| store::write_file(&path, &pdf).map_err(|_| "Check free space and save-folder permissions."))
+                .map(|()| (path, thumb, app));
+            post(main, Work::MergedPdf(result));
+        });
+        Ok(())
     }
 
     /// Set shots on a backdrop, as new shots.
@@ -488,6 +501,8 @@ impl App {
             // Finish the clip first.
             self.quitting = true;
             self.stop_rec(n);
+        } else if self.jobs > 0 {
+            self.quitting = true;
         } else {
             unsafe {
                 let _ = DestroyWindow(self.main);
@@ -1338,6 +1353,25 @@ pub extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, l: LPARAM) -> LRES
                         }
                         None => n.fail(),
                     }
+                    if a.quitting { a.quit(n); }
+                }
+                Work::MergedPdf(result) => {
+                    a.jobs -= 1;
+                    let clipboard = a.merge_clipboard.take();
+                    match result {
+                        Ok((path, thumb, app)) => match a.store.add(&path, Kind::Pdf, &thumb, &app, 0) {
+                            Ok(id) => {
+                                n.flash(&a.g, &a.store, id);
+                                // Respect anything copied while the PDF was being compressed.
+                                if clipboard == Some(unsafe { GetClipboardSequenceNumber() }) && a.copy(&[id]).ok() {
+                                    n.mark_copied(id);
+                                }
+                            }
+                            Err(_) => n.notice(&a.g, &a.store, "PDF saved", "Open the save folder to find it. The shelf could not add it."),
+                        },
+                        Err(hint) => n.notice(&a.g, &a.store, "Could not create the PDF", hint),
+                    }
+                    if a.quitting { a.quit(n); }
                 }
                 Work::ScrollPdf(result) => {
                     a.scroll_pdf_stop = None;
@@ -1686,6 +1720,7 @@ pub fn run() {
             rec_app: String::new(),
             floats: Vec::new(),
             jobs: 0,
+            merge_clipboard: None,
             seen: 0,
             quitting: false,
             interval: None,
