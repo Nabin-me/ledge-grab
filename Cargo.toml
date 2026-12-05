@@ -1,6 +1,6 @@
 [package]
 name = "ledge-grab"
-version = "0.1.3"
+version = "0.1.4"
 description = "Screenshots that live on the ledge."
 license = "MIT"
 repository = "https://github.com/Nabin-me/ledge-grab"
@@ -10,6 +10,7 @@ edition = "2024"
 
 [dependencies]
 gif = "0.14"
+libdeflater = "1"
 png = "0.18"
 regex-lite = "0.1"
 pdf-writer = "0.15"

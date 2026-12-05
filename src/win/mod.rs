@@ -96,6 +96,7 @@ enum Work {
     Indexed(shelf_ocr::Finished),
     Clip(Option<rec::Clip>),
     Gif(Option<(PathBuf, i64)>),
+    MergedPdf(Result<(PathBuf, Frame, String), &'static str>),
     ScrollPdf(Result<(PathBuf, Frame, String, scroll_pdf::End), (&'static str, &'static str)>),
     Failed,
 }
@@ -118,6 +119,8 @@ pub struct App {
     floats: Vec<Float>,
     /// Background jobs the notch shows as one moving line.
     pub jobs: usize,
+    /// Clipboard sequence at the start of the active screenshot PDF export.
+    merge_clipboard: Option<u32>,
     /// Last picture another app copied.
     seen: u64,
     shelf_ocr: shelf_ocr::ShelfOcr,
@@ -266,6 +269,7 @@ impl FrameTrace {
 
 /// Compatibility shim for today's plain PNG merge. Metadata-aware output
 /// belongs in the new encoder, not a flag that the old one silently ignores.
+#[cfg_attr(not(test), allow(dead_code))]
 struct QuickPdf;
 
 impl evidence::Encoder<PathBuf> for QuickPdf {
@@ -282,7 +286,8 @@ impl evidence::Encoder<PathBuf> for QuickPdf {
                 && p.redaction == evidence::Redaction::Unredacted)
                 .then(|| p.source.clone())
         }).collect::<Option<_>>().ok_or(())?;
-        pdf::merge(&files).ok_or(())
+        let opened: Vec<_> = files.iter().map(std::fs::File::open).collect::<std::io::Result<_>>().map_err(|_| ())?;
+        pdf::merge_open(opened).ok_or(())
     }
 }
 
@@ -459,29 +464,29 @@ impl App {
         Some(self.store.get(id)?.path.clone())
     }
 
-    pub fn merge(&mut self, ids: &[i64]) -> Option<i64> {
-        // The existing quick-PDF action is still a no-footer shortcut. Build
-        // the same ordered review plan a future interactive editor can adjust.
-        let items: Vec<_> = ids.iter().map(|id| self.store.get(*id).filter(|i| i.kind == Kind::Shot))
-            .collect::<Option<_>>()?;
-        let first_app = items.first()?.export_app();
+    pub fn merge(&mut self, ids: &[i64]) -> Result<(), &'static str> {
+        if self.merge_clipboard.is_some() {
+            return Err("Another PDF is being saved. Try again when it finishes.");
+        }
+        let items = self.store.pdf_items(ids).ok_or("Select screenshots that are still on the shelf.")?;
+        let first = items.first().ok_or("Select at least one screenshot.")?;
+        let first_app = first.export_app();
         let app = if items.iter().all(|i| i.export_app() == first_app) { first_app } else { "Mixed apps" }.to_owned();
-        let plan = evidence::Plan::new(items.iter().map(|i| {
-            let app = i.export_app();
-            evidence::Page::new(i.path.clone(), evidence::Metadata {
-                captured_at_ms: (i.created > 0).then_some(i.created),
-                app_name: (!app.trim().is_empty()).then(|| app.to_owned()),
-                window_title: None, // the shelf does not store a trusted title
-            }, evidence::Coverage::Still)
-        }).collect());
-        let bytes = plan.encode(&mut QuickPdf).ok()?;
-        let thumb = self.store.thumb(*ids.first()?)?;
-        let path = self.store.new_path("pdf", &app).ok()?;
-        store::write_file(&path, &bytes).ok()?;
-        let id = self.store.add(&path, Kind::Pdf, &thumb, &app, 0).ok()?;
-        // The PDF exists either way; the shelf shows whether it reached the clipboard.
-        let _ = self.copy(&[id]);
-        Some(id)
+        let thumb = self.store.thumb(first.id).ok_or("Could not read the first screenshot's thumbnail.")?;
+        // Keep handles to the selected captures while OCR may be renaming them.
+        let files: Vec<_> = items.iter().map(|i| std::fs::File::open(&i.path))
+            .collect::<std::io::Result<_>>().map_err(|_| "Check that every selected screenshot has finished saving and still exists.")?;
+        let path = self.store.new_path("pdf", &app).map_err(|_| "Check the save folder and its permissions.")?;
+        let main = self.main.0 as isize;
+        self.merge_clipboard = Some(unsafe { GetClipboardSequenceNumber() });
+        self.jobs += 1;
+        std::thread::spawn(move || {
+            let result = pdf::merge_open(files).ok_or("Could not read one of the selected screenshots.")
+                .and_then(|pdf| store::write_file(&path, &pdf).map_err(|_| "Check free space and save-folder permissions."))
+                .map(|()| (path, thumb, app));
+            post(main, Work::MergedPdf(result));
+        });
+        Ok(())
     }
 
     /// Set shots on a backdrop, as new shots.
@@ -561,6 +566,8 @@ impl App {
             // Finish the clip first.
             self.quitting = true;
             self.stop_rec(n);
+        } else if self.jobs > 0 {
+            self.quitting = true;
         } else {
             unsafe {
                 let _ = DestroyWindow(self.main);
@@ -787,7 +794,7 @@ impl App {
                 let (pdf, pages) = pdf::scroll_pages(&captured.frame)
                     .ok_or(("Could not encode the PDF", "Try a smaller selection and check the launch log."))?;
                 let thumb = captured.frame.thumb(store::THUMB.0, store::THUMB.1);
-                let output = if end == scroll_pdf::End::NoMoreMovement { path } else {
+                let output = if end.is_complete() { path } else {
                     let stem = path.file_stem().and_then(|n| n.to_str())
                         .ok_or(("Cannot name the partial PDF", "Choose a different save folder."))?;
                     path.with_file_name(format!("{stem} - partial.pdf"))
@@ -887,11 +894,14 @@ impl App {
             }
             Outcome::Shot(r) => match o.mode {
                 Mode::ScrollPdf => {
-                    let app = o.app(r);
-                    let target = o.previous_window();
-                    o.refocus();
+                    let target = o.window_at(r).unwrap_or_else(|| HWND(o.previous_window() as *mut _));
+                    let app = {
+                        let name = capture::app_name(target);
+                        if name.is_empty() { o.app(r) } else { name }
+                    };
+                    o.focus_window(target);
                     o.close();
-                    self.start_scroll_pdf(n, r, target, app);
+                    self.start_scroll_pdf(n, r, target.0 as isize, app);
                 }
                 Mode::Scroll => {
                     let app = o.app(r);
@@ -1401,6 +1411,25 @@ pub extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, l: LPARAM) -> LRES
                         }
                         None => n.fail(),
                     }
+                    if a.quitting { a.quit(n); }
+                }
+                Work::MergedPdf(result) => {
+                    a.jobs -= 1;
+                    let clipboard = a.merge_clipboard.take();
+                    match result {
+                        Ok((path, thumb, app)) => match a.store.add(&path, Kind::Pdf, &thumb, &app, 0) {
+                            Ok(id) => {
+                                n.flash(&a.g, &a.store, id);
+                                // Respect anything copied while the PDF was being compressed.
+                                if clipboard == Some(unsafe { GetClipboardSequenceNumber() }) && a.copy(&[id]).ok() {
+                                    n.mark_copied(id);
+                                }
+                            }
+                            Err(_) => n.notice(&a.g, &a.store, "PDF saved", "Open the save folder to find it. The shelf could not add it."),
+                        },
+                        Err(hint) => n.notice(&a.g, &a.store, "Could not create the PDF", hint),
+                    }
+                    if a.quitting { a.quit(n); }
                 }
                 Work::ScrollPdf(result) => {
                     a.scroll_pdf_stop = None;
@@ -1408,7 +1437,8 @@ pub extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, l: LPARAM) -> LRES
                     match result {
                         Ok((path, thumb, app, end)) => {
                             if let Ok(id) = a.store.add(&path, Kind::Pdf, &thumb, &app, 0) {
-                                n.pdf_saved(&a.g, &a.store, id, end != scroll_pdf::End::NoMoreMovement);
+                                let partial = if end.is_complete() { None } else { Some(end.partial_details()) };
+                                n.pdf_saved(&a.g, &a.store, id, partial);
                             } else {
                                 // The file is already safely written; don't delete it on an index error.
                                 n.pdf_error(&a.g, &a.store, "PDF saved, shelf index failed", "Look in the preview save folder for your PDF.");
@@ -1785,6 +1815,7 @@ pub fn run() {
             rec_app: String::new(),
             floats: Vec::new(),
             jobs: 0,
+            merge_clipboard: None,
             seen: 0,
             shelf_ocr: Default::default(),
             quitting: false,

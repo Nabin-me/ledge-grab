@@ -358,12 +358,20 @@ impl Overlay {
         self.prev.0 as isize
     }
 
-    pub fn refocus(&self) {
+    pub fn window_at(&self, r: RECT) -> Option<HWND> {
+        window_at(&self.wins, r)
+    }
+
+    pub fn focus_window(&self, h: HWND) {
         unsafe {
-            if IsWindow(Some(self.prev)).as_bool() {
-                let _ = SetForegroundWindow(self.prev);
+            if IsWindow(Some(h)).as_bool() {
+                let _ = SetForegroundWindow(h);
             }
         }
+    }
+
+    pub fn refocus(&self) {
+        self.focus_window(self.prev);
     }
 
     fn touch(&mut self) {
@@ -507,6 +515,9 @@ impl Overlay {
     fn selection(&self) -> Option<RECT> {
         if self.mode == Mode::Color || self.tool != Tool::Region {
             return None;
+        }
+        if self.mode == Mode::ScrollPdf {
+            return self.start.map(|s| rect(s, self.cur));
         }
         match self.start {
             Some(s) if self.mode != Mode::Window => Some(rect(s, self.cur)),
@@ -1129,6 +1140,9 @@ impl Overlay {
             let Some(s) = self.start.take() else { return Outcome::None };
             let r = rect(s, self.cur);
             let (w, h) = wh(&r);
+            if self.mode == Mode::ScrollPdf {
+                return if w >= 5 && h >= 5 { Outcome::Shot(r) } else { Outcome::None };
+            }
             if self.mode == Mode::Window || (w < 5 && h < 5) {
                 return self.snap().map(Outcome::Shot).unwrap_or(Outcome::None);
             }
@@ -1184,6 +1198,9 @@ impl Overlay {
             return Outcome::None;
         }
         if k == VK_RETURN.0 || k == VK_SPACE.0 {
+            if self.mode == Mode::ScrollPdf {
+                return Outcome::None;
+            }
             if self.mode == Mode::Color {
                 return self.pixel().map(Outcome::Color).unwrap_or(Outcome::None);
             }

@@ -76,6 +76,12 @@ impl Item {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PdfOrder {
+    OldestFirst,
+    NewestFirst,
+}
+
 #[derive(Clone)]
 pub struct Settings {
     pub folder: PathBuf,
@@ -88,6 +94,7 @@ pub struct Settings {
     pub history: bool,
     /// Save new screenshots without adding them to visible previews.
     pub save_only: bool,
+    pub pdf_order: PdfOrder,
     pub keep_days: i64,
     pub delay: i64,
     pub interval: i64,
@@ -259,6 +266,7 @@ impl Store {
                 clip: (MOD_SHIFT, VK_SNAPSHOT),
                 history: true,
                 save_only: false,
+                pdf_order: PdfOrder::OldestFirst,
                 keep_days: 7,
                 delay: 3,
                 interval: 60,
@@ -303,6 +311,10 @@ impl Store {
             clip: pair(self.kv("clip"), d.clip),
             history: self.kv("history").map(|v| v == "1").unwrap_or(d.history),
             save_only: self.kv("save_only").map(|v| v == "1").unwrap_or(d.save_only),
+            pdf_order: match self.kv("pdf_order").as_deref() {
+                Some("newest_first") => PdfOrder::NewestFirst,
+                _ => PdfOrder::OldestFirst,
+            },
             keep_days: num(self.kv("keep_days"), d.keep_days),
             delay: num(self.kv("delay"), d.delay),
             interval: num(self.kv("interval"), d.interval),
@@ -324,6 +336,10 @@ impl Store {
         }
         put("history", (s.history as i64).to_string());
         put("save_only", (s.save_only as i64).to_string());
+        put("pdf_order", match s.pdf_order {
+            PdfOrder::OldestFirst => "oldest_first",
+            PdfOrder::NewestFirst => "newest_first",
+        }.into());
         put("keep_days", s.keep_days.to_string());
         put("delay", s.delay.to_string());
         put("interval", s.interval.to_string());
@@ -375,6 +391,15 @@ impl Store {
 
     pub fn get(&self, id: i64) -> Option<&Item> {
         self.items.iter().find(|i| i.id == id)
+    }
+
+    pub fn pdf_items(&self, ids: &[i64]) -> Option<Vec<&Item>> {
+        let mut items = ids.iter().map(|id| self.get(*id)).collect::<Option<Vec<_>>>()?;
+        items.sort_unstable_by_key(|item| (item.created, item.id));
+        if self.settings.pdf_order == PdfOrder::NewestFirst {
+            items.reverse();
+        }
+        Some(items)
     }
 
     /// Tiles in display order; each is one item or one stack.
@@ -742,6 +767,40 @@ mod tests {
     }
 
     #[test]
+    fn pdf_order_uses_capture_time_and_survives_a_restart() {
+        let temp = std::env::temp_dir().join(format!("ledge-pdf-order-{}-{}", std::process::id(), now_ms()));
+        let base = temp.join("shots");
+        let mut st = Store::open_at(&temp, base.clone()).unwrap();
+        let thumb = Frame::new(2, 2);
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            let path = st.new_path("png", "Explorer").unwrap();
+            write_file(&path, &encode_png(&thumb)).unwrap();
+            ids.push(st.add(&path, Kind::Shot, &thumb, "Explorer", 0).unwrap());
+        }
+        let (a, b, c) = (ids[0], ids[1], ids[2]);
+        // B and C share a capture time. A is newer than either, and C is pinned.
+        let now = now_ms();
+        st.db.execute("UPDATE items SET created = ? + (id = ?)", params![now, a]).unwrap();
+        st.pin(&[c], true);
+        let pages = |st: &Store| st.pdf_items(&[c, a, b]).unwrap().iter().map(|i| i.id).collect::<Vec<_>>();
+        assert_eq!(pages(&st), [b, c, a]);
+        st.settings.pdf_order = PdfOrder::NewestFirst;
+        st.save_settings();
+        drop(st);
+
+        let mut st = Store::open_at(&temp, base.clone()).unwrap();
+        assert_eq!(pages(&st), [a, c, b]);
+        st.settings.pdf_order = PdfOrder::OldestFirst;
+        st.save_settings();
+        drop(st);
+        let st = Store::open_at(&temp, base).unwrap();
+        assert_eq!(pages(&st), [b, c, a]);
+        drop(st);
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
     fn dated_paths_use_local_day_and_source_app() {
         let root = Path::new("Captures");
         let first = dated_location(root, "Adobe Premiere Pro", [2026, 11, 25], [23, 59, 59, 998]);
@@ -1103,7 +1162,7 @@ fn xdg_pictures(file: &str, home: &Path) -> Option<PathBuf> {
     (p != *home && !v.is_empty()).then_some(p)
 }
 
-/// Opaque RGB PNG. The PDF writer reuses the compressed stream as is.
+/// Encode an opaque RGB screenshot or thumbnail for fast saving.
 pub fn encode_png(f: &Frame) -> Vec<u8> {
     try_encode_png(f).unwrap_or_default()
 }

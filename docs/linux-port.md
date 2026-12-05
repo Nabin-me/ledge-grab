@@ -14,6 +14,19 @@ contents and image sizes. Run it with:
     tests/linux/session.sh wayland tests/linux/e2e.sh target/debug/ledge-grab ~/e2e-wayland
     tests/linux/session.sh x11     tests/linux/e2e.sh target/debug/ledge-grab ~/e2e-x11
 
+Pixel checks paint every monitor with `pattern.py`, whose pixels encode the monitor
+and device pixel they belong to, and compare captures and pasted images with what
+each pixel should be (`verify.py`):
+
+    tests/linux/multimonitor.sh BIN OUT physical|logical left|above   # two monitors, scales 2 and 1
+    tests/linux/multimonitor.sh BIN OUT x11 single
+    tests/linux/session.sh wayland tests/linux/sequential.sh BIN OUT  # three pastes, three captures, in order
+
+`sudo tests/linux/install_check.sh deb|tar PACKAGE OUT` installs a package, runs
+`ledge-grab-setup` for a fresh account, signs in twice (Wayland, then X11), and
+removes everything again. Xvfb has a single output, so X11 multi-monitor needs a
+real or virtual machine; X11 also has one scale for all monitors.
+
 ## GNOME Shell extension
 
 `gnome/ledge-grab@ledgegrab` does what GNOME won't let an app do for itself:
@@ -54,8 +67,8 @@ Windows code moves behind `cfg(windows)`; Linux gets its own platform layer:
 |---|---|
 | `gfx` (Direct2D, DirectWrite, DirectComposition) | Same `Canvas` API on tiny-skia (software) with bundled Inter font and drawn icons; frames shown in a GTK4 window |
 | window/message loop in `main` | GTK4 main loop; timers via glib |
-| `capture` (Windows Graphics Capture, GDI) | X11: GetImage on the root window. Wayland: the Shell extension's screenshot, else the Screenshot portal (full screen, then crop) |
-| `overlay` (region picker) | Fullscreen GTK window over a frozen screenshot |
+| `capture` (Windows Graphics Capture, GDI) | One image per monitor at its own density. X11: GetImage per RandR monitor. Wayland: the Shell extension's `Layout` and `ScreenshotArea`, else one Screenshot portal image cut along Mutter's DisplayConfig layout |
+| `overlay` (region picker) | One fullscreen GTK window per monitor over its frozen capture; the selection is kept in stage coordinates so it crosses monitors |
 | `clip` (delayed rendering, CF_DIBV5/PNG) | GdkContentProvider serving `image/png`; each read request is a paste |
 | global hotkeys (RegisterHotKey) | GNOME custom keybinding (both sessions) that runs `ledge-grab --region` / `--screen`; the running instance receives it over D-Bus (GApplication command line) |
 | paste hook (WH_KEYBOARD_LL) | Not needed: the clipboard source sees every read, in order |
@@ -73,11 +86,11 @@ Phase 1 status. "tested" means covered by `tests/linux/e2e.sh` passing in a head
 | Ledge at top centre, always on top | ✅ tested | ✅ tested | Hangs under the top bar. Both sessions use the Shell extension |
 | Rest / shelf on hover | ✅ tested | ✅ tested | Recency dots are drawn but not checked by the test |
 | Shelf: select, copy, delete | ✅ tested | ✅ tested | Pin, hide, rename: later phase |
-| Region / screen capture | ✅ tested | ✅ tested | Region: drag on a frozen frame, Esc cancels. Without the extension, Wayland asks for screenshot permission once |
+| Region / screen capture | ✅ tested | ✅ tested | `--screen` saves the monitor under the pointer. Regions may cross monitors in either direction and use the highest density they touch, as GNOME's own screenshot UI does. Pixel-checked on two monitors (scales 2 and 1) in both Wayland layout modes; X11 on one output. Without the extension, Wayland asks for permission once and `--screen` uses the primary monitor |
 | Capture copies to clipboard | ✅ tested | ✅ tested | Wayland: through the Shell extension |
 | Window capture | | | Wayland: no foreground-window query; uses the portal's interactive window pick |
-| Global shortcuts | partial | partial | `--region` / `--screen` reach the running app (tested); installing them as GNOME custom shortcuts: later phase |
-| Sequential Copy (A, B, C on rapid paste) | ✅ tested | ✅ tested | Pastes come out in order; the last image stays after the queue; the queue ends when another app copies |
+| Global shortcuts | partial | partial | `ledge-grab-setup` adds them as GNOME custom shortcuts (checked as configured); pressing them needs gnome-settings-daemon, not run headless |
+| Sequential Copy (A, B, C on rapid paste) | ✅ tested | ✅ tested | Three pastes give three different captures, pixel-checked, in shelf order whatever order the tiles were picked; the last image stays after the queue; the queue ends when another app copies |
 | Copied-image capture from other apps | | | Wayland: only while the ledge has focus |
 | Merge PDF, Stack, Background, GIF | | | Pure code |
 | Float above windows | | | Wayland: needs the extension |

@@ -45,8 +45,9 @@ shortcut() { # shortcut ID NAME COMMAND BINDING
 
 autostart() { # autostart BIN
   mkdir -p "$config/autostart"
-  printf '[Desktop Entry]\nType=Application\nName=Ledge Grab\nExec=%s\nIcon=%s\nX-GNOME-Autostart-enabled=true\n' \
-    "$1" "$APP" > "$config/autostart/$APP.desktop"
+  # TryExec: if the app is uninstalled without --remove, GNOME skips the entry.
+  printf '[Desktop Entry]\nType=Application\nName=Ledge Grab\nTryExec=%s\nExec=%s\nIcon=%s\nX-GNOME-Autostart-enabled=true\n' \
+    "$1" "$1" "$APP" > "$config/autostart/$APP.desktop"
 }
 
 remove() {

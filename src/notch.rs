@@ -4,7 +4,7 @@ use crate::capture::{Frame, Monitor, cursor, monitors};
 use crate::gfx::*;
 use crate::overlay::Mode;
 use crate::pointer_timing::{CLOSE_MS, Dwell, OPEN_MS, PANEL_CLOSE_MS, Wake, in_hover_zone};
-use crate::store::{Filter, Kind, Store};
+use crate::store::{Filter, Kind, PdfOrder, Store};
 use crate::{App, T_DWELL, T_FLASH, T_LEAVE, WM_DRAG_OUT, testing};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -63,7 +63,7 @@ pub enum View {
     /// Recording a clip.
     Rec,
     PdfScroll,
-    PdfSaved(i64, bool),
+    PdfSaved(i64, Option<(&'static str, &'static str)>),
     /// A titled message with a next step; also used for Scroll to PDF errors.
     PdfError(&'static str, &'static str),
     /// Sequential Copy in progress, in place of the resting ledge.
@@ -104,6 +104,7 @@ pub enum Btn {
     History,
     Login,
     SaveOnly,
+    PdfOrder(PdfOrder),
     HideShot,
     OpenFolder,
     Search,
@@ -269,10 +270,11 @@ pub fn size(g: &Gfx, st: &Store, v: View) -> (f32, f32, f32) {
             (w, PAD + rows * (TILE.1 + GAP) + BAR, 28.0)
         }
         View::Menu => (424.0, PAD * 2.0 + 8.0 * 38.0 + 4.0, 28.0),
-        View::Settings => (400.0, PAD * 2.0 + 12.0 * SETTINGS_ROW + 40.0, 28.0),
+        View::Settings => (400.0, PAD * 2.0 + 13.0 * SETTINGS_ROW + 40.0, 28.0),
         View::Rec => (118.0, 36.0, 16.0),
-        View::PdfScroll | View::PdfSaved(..) => (232.0, 40.0, 18.0),
-        View::PdfError(..) => (390.0, 68.0, 18.0),
+        View::PdfScroll | View::PdfSaved(_, None) => (232.0, 40.0, 18.0),
+        View::PdfSaved(_, Some(..)) => (430.0, 78.0, 18.0),
+        View::PdfError(..) => (420.0, 76.0, 18.0),
         View::Queue => (330.0, 48.0, 18.0),
         View::Flash(_) => (TILE.0 + PAD * 2.0, 116.0, 26.0),
         View::Count(_) | View::Done => {
@@ -695,9 +697,12 @@ impl Notch {
         self.show(g, st, View::PdfError(title, hint));
     }
 
-    pub fn pdf_saved(&mut self, g: &Gfx, st: &Store, id: i64, partial: bool) {
+    pub fn pdf_saved(&mut self, g: &Gfx, st: &Store, id: i64, partial: Option<(&'static str, &'static str)>) {
+        self.hide(false);
         self.show(g, st, View::PdfSaved(id, partial));
-        unsafe { SetTimer(Some(self.sensor), T_FLASH, 5000, None); }
+        if partial.is_none() {
+            unsafe { SetTimer(Some(self.sensor), T_FLASH, 5000, None); }
+        }
     }
 
     /// Something didn't work and the user should know what and what to do.
@@ -964,9 +969,11 @@ impl Notch {
                 b(&mut v, Btn::History, R::new(right - 48.0, row(8), 48.0, 30.0));
                 b(&mut v, Btn::Login, R::new(right - 48.0, row(9), 48.0, 30.0));
                 b(&mut v, Btn::SaveOnly, R::new(right - 48.0, row(10), 48.0, 30.0));
-                b(&mut v, Btn::IndexToggle, R::new(right - 48.0, row(11), 48.0, 30.0));
+                b(&mut v, Btn::PdfOrder(PdfOrder::OldestFirst), R::new(right - 178.0, row(11), 86.0, 30.0));
+                b(&mut v, Btn::PdfOrder(PdfOrder::NewestFirst), R::new(right - 86.0, row(11), 86.0, 30.0));
+                b(&mut v, Btn::IndexToggle, R::new(right - 48.0, row(12), 48.0, 30.0));
                 if st.search_enabled {
-                    b(&mut v, Btn::IndexExisting, R::new(right - 190.0, row(11), 134.0, 30.0));
+                    b(&mut v, Btn::IndexExisting, R::new(right - 190.0, row(12), 134.0, 30.0));
                 }
                 let fy = h - PAD - 32.0;
                 b(&mut v, Btn::Close, R::new(PAD, fy, 36.0, 32.0));
@@ -976,7 +983,11 @@ impl Notch {
             }
             View::Rec => b(&mut v, Btn::StopRec, R::new(0.0, 0.0, w, h)),
             View::PdfScroll => b(&mut v, Btn::StopPdf, R::new(8.0, 4.0, w - 16.0, h - 8.0)),
-            View::PdfSaved(id, _) => b(&mut v, Btn::OpenPdf(id), R::new(8.0, 4.0, w - 16.0, h - 8.0)),
+            View::PdfSaved(id, None) => b(&mut v, Btn::OpenPdf(id), R::new(8.0, 4.0, w - 16.0, h - 8.0)),
+            View::PdfSaved(id, Some(..)) => {
+                b(&mut v, Btn::OpenPdf(id), R::new(w - 94.0, 14.0, 56.0, 26.0));
+                b(&mut v, Btn::DismissPdfError, R::new(w - 30.0, 12.0, 22.0, 24.0));
+            }
             View::PdfError(..) => b(&mut v, Btn::DismissPdfError, R::new(0.0, 0.0, w, h)),
             View::Queue => {
                 b(&mut v, Btn::QueueStop, R::new(w - 40.0, 8.0, 32.0, 32.0));
@@ -1234,13 +1245,20 @@ impl Notch {
                 let label = if app.scroll_pdf_stopping() { "Saving PDF…" } else { "Scroll to PDF   ·   Stop & Save" };
                 pill(Btn::StopPdf, label, INK);
             }
-            View::PdfSaved(id, partial) => {
-                pill(Btn::OpenPdf(id), if partial { "Partial PDF saved   ·   Open" } else { "PDF saved   ·   Open" }, INK);
+            View::PdfSaved(id, None) => {
+                pill(Btn::OpenPdf(id), "PDF saved   ·   Open", INK);
+            }
+            View::PdfSaved(id, Some((title, hint))) => {
+                c.circle(19.0, 23.0, 4.0, 0xf5a524, 1.0);
+                c.text_w(title, R::new(31.0, 10.0, w - 130.0, 24.0), 14.0, 650, INK, 1.0, Align::Left);
+                c.text_wrap(hint, R::new(18.0, 35.0, w - 36.0, h - 42.0), 12.0, DIM, 1.0, Align::Left);
+                pill(Btn::OpenPdf(id), "Open", INK);
+                c.text("×", R::new(w - 27.0, 12.0, 21.0, 22.0), 15.0, DIM, 1.0, Align::Center);
             }
             View::PdfError(title, hint) => {
                 c.circle(19.0, 23.0, 4.0, RED, 1.0);
-                c.text_w(title, R::new(31.0, 10.0, w - 48.0, 24.0), 14.0, 650, INK, 1.0, Align::Left);
-                c.text(hint, R::new(18.0, 32.0, w - 38.0, 22.0), 12.0, DIM, 1.0, Align::Left);
+                c.text_w(title, R::new(31.0, 10.0, w - 62.0, 24.0), 14.0, 650, INK, 1.0, Align::Left);
+                c.text_wrap(hint, R::new(18.0, 35.0, w - 36.0, h - 42.0), 12.0, DIM, 1.0, Align::Left);
                 c.text("×", R::new(w - 27.0, 8.0, 21.0, 22.0), 15.0, DIM, 1.0, Align::Center);
             }
             View::Queue => {
@@ -1412,6 +1430,7 @@ impl Notch {
                     "Copied images",
                     "Launch at login",
                     "Save screenshots without preview",
+                    "PDF page order",
                 ];
                 for (n, t) in rows.iter().enumerate() {
                     let y = PAD + n as f32 * SETTINGS_ROW;
@@ -1466,6 +1485,17 @@ impl Notch {
                     let t = R::new(r.x, r.y + 2.0, 46.0, 26.0);
                     c.fill(t, 13.0, if on { INK } else { PILL_HOVER }, 1.0);
                     c.circle(if on { t.x + 33.0 } else { t.x + 13.0 }, t.cy(), 9.5, if on { BLACK } else { DIM }, 1.0);
+                }
+                for (order, label) in [(PdfOrder::OldestFirst, "Oldest first"), (PdfOrder::NewestFirst, "Newest first")] {
+                    let b = Btn::PdfOrder(order);
+                    if order == s.pdf_order {
+                        if let Some(r) = at(b) {
+                            c.fill(r, r.h / 2.0, INK, 1.0);
+                            c.text(label, r, 13.0, BLACK, 1.0, Align::Center);
+                        }
+                    } else {
+                        pill(b, label, INK);
+                    }
                 }
                 round(Btn::Close, glyph::BACK, INK);
                 pill(Btn::PresetRules, "Redaction rules", INK);
@@ -1945,7 +1975,7 @@ impl Notch {
         let transition = match id {
             T_DWELL => self.open_dwell.poll(Instant::now()),
             T_LEAVE => self.close_grace.poll(Instant::now()),
-            T_FLASH if matches!(self.view, View::Flash(_) | View::Done | View::PdfSaved(..)) => {
+            T_FLASH if matches!(self.view, View::Flash(_) | View::Done | View::PdfSaved(_, None)) => {
                 self.show(&app.g, &app.store, View::Rest);
                 return false;
             }
@@ -2233,12 +2263,14 @@ impl Notch {
                 std::thread::spawn(move || crate::clip::recycle(&files));
             }
             Btn::Merge => {
-                let ids = std::mem::take(&mut self.sel);
                 self.more = false;
-                if let Some(id) = app.merge(&ids) {
-                    self.scroll.go(0.0, 0.35, Curve::Emphasized);
-                    self.refresh(&app.g, &app.store);
-                    self.mark_copied(id);
+                match app.merge(&self.sel) {
+                    Ok(()) => {
+                        self.sel.clear();
+                        self.scroll.go(0.0, 0.35, Curve::Emphasized);
+                        self.refresh(&app.g, &app.store);
+                    }
+                    Err(hint) => self.notice(&app.g, &app.store, "Could not start the PDF", hint),
                 }
             }
             Btn::Backdrop => {
@@ -2320,8 +2352,12 @@ impl Notch {
             Btn::StopPdf => app.stop_scroll_pdf(self),
             Btn::DismissPdfError => self.show(&app.g, &app.store, View::Rest),
             Btn::OpenPdf(id) => {
-                if let Some(path) = app.file(id) { crate::clip::open_file(&path); }
-                self.show(&app.g, &app.store, View::Rest);
+                if let Some(path) = app.file(id).filter(|p| p.exists()) {
+                    crate::clip::open_file(&path);
+                    self.show(&app.g, &app.store, View::Rest);
+                } else {
+                    self.pdf_error(&app.g, &app.store, "PDF file not found", "Check the save folder; the file may have been moved.");
+                }
             }
             Btn::Quit => app.quit(self),
             Btn::Key(n) => app.record_key(self, n),
@@ -2341,8 +2377,15 @@ impl Notch {
                 app.store.settings.history = !app.store.settings.history;
                 app.store.save_settings();
             }
+            Btn::PdfOrder(order) => {
+                app.store.settings.pdf_order = order;
+                app.store.save_settings();
+            }
             Btn::Login => {
-                if crate::scroll_pdf_preview() { return self.fail(); }
+                if crate::scroll_pdf_preview() {
+                    self.notice(&app.g, &app.store, "Unavailable in preview", "Launch at login is disabled in Scroll to PDF preview.");
+                    return;
+                }
                 app.login = !app.login;
                 crate::set_login(app.login);
             }

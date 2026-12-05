@@ -79,7 +79,7 @@ pub struct Gfx {
     dw: IDWriteFactory5,
     fonts: IDWriteFontCollection1,
     dcomp: IDCompositionDevice,
-    formats: std::cell::RefCell<HashMap<(u32, bool, i32), IDWriteTextFormat>>,
+    formats: std::cell::RefCell<HashMap<(u32, bool, i32, bool), IDWriteTextFormat>>,
 }
 
 impl Gfx {
@@ -160,7 +160,11 @@ impl Gfx {
     }
 
     pub fn format(&self, size: f32, icon: bool, weight: i32) -> IDWriteTextFormat {
-        let key = ((size * 4.0) as u32, icon, weight);
+        self.format_ex(size, icon, weight, false)
+    }
+
+    pub fn format_ex(&self, size: f32, icon: bool, weight: i32, wrap: bool) -> IDWriteTextFormat {
+        let key = ((size * 4.0) as u32, icon, weight, wrap);
         if let Some(f) = self.formats.borrow().get(&key) {
             return f.clone();
         }
@@ -178,8 +182,8 @@ impl Gfx {
                     w!("en-us"),
                 )
                 .unwrap();
-            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = f.SetWordWrapping(if wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP });
+            let _ = f.SetParagraphAlignment(if wrap { DWRITE_PARAGRAPH_ALIGNMENT_NEAR } else { DWRITE_PARAGRAPH_ALIGNMENT_CENTER });
             self.formats.borrow_mut().insert(key, f.clone());
             f
         }
@@ -422,6 +426,26 @@ impl Canvas<'_> {
 
     pub fn text(&self, s: &str, r: R, size: f32, hex: u32, a: f32, al: Align) {
         self.text_w(s, r, size, 500, hex, a, al)
+    }
+
+    pub fn text_wrap(&self, s: &str, r: R, size: f32, hex: u32, a: f32, al: Align) {
+        unsafe {
+            let f = self.g.format_ex(size, false, 500, true);
+            let _ = f.SetTextAlignment(match al {
+                Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            });
+            let t: Vec<u16> = s.encode_utf16().collect();
+            self.ctx.DrawText(
+                &t,
+                &f,
+                &r.d2d(),
+                &self.brush(hex, a),
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
     }
 
     pub fn icon(&self, glyph: u16, r: R, size: f32, hex: u32, a: f32) {
