@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use crate::win::search_edit::SearchEdit;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -17,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Result, w};
 use windows_numerics::Matrix3x2;
 
-const WIN: (f32, f32) = (760.0, 470.0);
+const WIN_W: f32 = 760.0;
 const EAR: f32 = 14.0;
 pub const TILE: (f32, f32) = (132.0, 84.0);
 const GAP: f32 = 10.0;
@@ -27,6 +28,34 @@ const ROWS: usize = 3;
 const BAR: f32 = 52.0;
 const SEARCH_TOP: f32 = 40.0;
 const SETTINGS_ROW: f32 = 33.0;
+const SETTINGS_W: f32 = 400.0;
+const SETTINGS_H: f32 = PAD * 2.0 + 13.0 * SETTINGS_ROW + 40.0;
+// A full search shelf is the tallest non-Settings view.
+const SHELF_CANVAS_H: f32 = PAD + ROWS as f32 * (TILE.1 + GAP) + BAR + SEARCH_TOP;
+
+fn island_ear(view_scale: f32) -> f32 {
+    EAR * view_scale
+}
+
+fn settings_fit(work: RECT, scale: f32) -> f32 {
+    // Round the physical panel out, never past the integer work-area edge.
+    let w = (work.right - work.left).max(1) as f32;
+    let h = (work.bottom - work.top).max(1) as f32;
+    1.0f32.min(w / ((SETTINGS_W + EAR * 2.0) * scale)).min(h / (SETTINGS_H * scale))
+}
+
+fn settings_work_area(mon: Monitor) -> RECT {
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if unsafe { GetMonitorInfoW(HMONITOR(mon.handle as *mut _), &mut mi).as_bool() } {
+        mi.rcWork
+    } else {
+        mon.rect
+    }
+}
+
+fn canvas_height(work: RECT, scale: f32) -> f32 {
+    SHELF_CANVAS_H.max(SETTINGS_H * settings_fit(work, scale))
+}
 const DESK_SHIFT: f32 = 480.0;
 const THUMB_CACHE_LIMIT: usize = 48;
 const THUMB_WARM_LIMIT: usize = 24;
@@ -147,6 +176,7 @@ pub struct Notch {
     surf: Surface,
     pub mon: Monitor,
     pub s: f32,
+    settings_work: RECT,
     pub view: View,
     prev: Option<View>,
     swap: Instant,
@@ -189,6 +219,7 @@ pub struct Notch {
     queue_ui: Option<crate::QueueView>,
     search: Option<SearchEdit>,
     search_query: String,
+    search_cursor: Option<i64>,
     search_failed: bool,
 }
 
@@ -204,6 +235,28 @@ fn group_of(st: &Store, v: View, id: i64) -> Vec<i64> {
 }
 
 /// Cut to a width, with an ellipsis.
+fn search_index(hits: &[Vec<i64>], id: i64) -> Option<usize> {
+    hits.iter().position(|hit| hit.first() == Some(&id))
+}
+
+fn step_search(hits: &[Vec<i64>], active: Option<i64>, down: bool) -> Option<i64> {
+    let last = hits.len().checked_sub(1)?;
+    let i = active.and_then(|id| search_index(hits, id));
+    let next = match (i, down) {
+        (Some(i), true) => (i + 1).min(last),
+        (Some(i), false) => i.saturating_sub(1),
+        (None, true) => 0,
+        (None, false) => last,
+    };
+    hits[next].first().copied()
+}
+
+fn search_scroll(index: usize, scroll: f32) -> f32 {
+    let row = index / COLS;
+    let stride = TILE.1 + GAP;
+    scroll.clamp(row.saturating_sub(ROWS - 1) as f32 * stride, row as f32 * stride)
+}
+
 fn fitted(g: &Gfx, s: &str, size: f32, w: f32) -> String {
     if g.measure(s, size, 500) <= w {
         return s.into();
@@ -270,7 +323,7 @@ pub fn size(g: &Gfx, st: &Store, v: View) -> (f32, f32, f32) {
             (w, PAD + rows * (TILE.1 + GAP) + BAR, 28.0)
         }
         View::Menu => (424.0, PAD * 2.0 + 8.0 * 38.0 + 4.0, 28.0),
-        View::Settings => (400.0, PAD * 2.0 + 13.0 * SETTINGS_ROW + 40.0, 28.0),
+        View::Settings => (SETTINGS_W, SETTINGS_H, 28.0),
         View::Rec => (118.0, 36.0, 16.0),
         View::PdfScroll | View::PdfSaved(_, None) => (232.0, 40.0, 18.0),
         View::PdfSaved(_, Some(..)) => (430.0, 78.0, 18.0),
@@ -354,13 +407,15 @@ impl Notch {
                 let _ = SetWindowDisplayAffinity(win, WDA_EXCLUDEFROMCAPTURE);
             }
             let s = mon.dpi as f32 / 96.0;
-            let surf = g.surface(win, (WIN.0 * s) as i32, (WIN.1 * s) as i32)?;
+            let settings_work = settings_work_area(mon);
+            let surf = g.surface(win, (WIN_W * s) as i32, (canvas_height(settings_work, s) * s).ceil() as i32)?;
             Ok(Notch {
                 win,
                 sensor,
                 surf,
                 mon,
                 s,
+                settings_work,
                 view: View::Rest,
                 prev: None,
                 swap: Instant::now(),
@@ -398,6 +453,7 @@ impl Notch {
                 queue_ui: None,
                 search: None,
                 search_query: String::new(),
+                search_cursor: None,
                 search_failed: false,
             })
         }
@@ -412,15 +468,34 @@ impl Notch {
         self.place();
     }
 
+    fn view_scale(&self, view: View) -> f32 {
+        if view == View::Settings { settings_fit(self.settings_work, self.s) } else { 1.0 }
+    }
+
+    fn top_px(&self) -> i32 {
+        if self.view == View::Settings { self.settings_work.top } else { self.mon.rect.top }
+    }
+
     fn center_px(&self) -> i32 {
-        (self.mon.rect.left + self.mon.rect.right) / 2 + (self.shift * self.s) as i32
+        let center = (self.mon.rect.left + self.mon.rect.right) / 2 + (self.shift * self.s) as i32;
+        if self.view != View::Settings {
+            return center;
+        }
+        let work = self.settings_work;
+        let k = self.view_scale(self.view);
+        let half = (((SETTINGS_W * 0.5 * k + island_ear(k)) * self.s).ceil() as i32)
+            .min((work.right - work.left).max(0) / 2);
+        center.clamp(work.left + half, work.right.max(work.left) - half)
     }
 
     /// Screen rectangle of the island at its current target size.
     pub fn island_px(&self) -> RECT {
         let (w, h) = (self.w.to * self.s, self.h.to * self.s);
         let l = self.center_px() - (w / 2.0) as i32;
-        RECT { left: l, top: self.mon.rect.top, right: l + w as i32, bottom: self.mon.rect.top + h.ceil() as i32 }
+        let top = self.top_px();
+        let bottom = top + h.ceil() as i32;
+        let bottom = if self.view == View::Settings { bottom.min(self.settings_work.bottom) } else { bottom };
+        RECT { left: l, top, right: l + w as i32, bottom }
     }
 
     /// Where a new shot lands, in screen pixels.
@@ -433,15 +508,15 @@ impl Notch {
 
     fn place(&mut self) {
         let r = self.island_px();
-        let ww = (WIN.0 * self.s) as i32;
+        let ww = (WIN_W * self.s) as i32;
         unsafe {
             let _ = SetWindowPos(
                 self.win,
                 Some(HWND_TOPMOST),
                 self.center_px() - ww / 2,
-                self.mon.rect.top,
+                self.top_px(),
                 ww,
-                (WIN.1 * self.s) as i32,
+                (canvas_height(self.settings_work, self.s) * self.s).ceil() as i32,
                 SWP_NOACTIVATE,
             );
             let _ = SetWindowPos(
@@ -461,15 +536,29 @@ impl Notch {
     }
 
     /// Monitor layout, DPI, or Personal Desk changed.
-    pub fn adapt(&mut self, g: &Gfx, desk: bool) {
+    pub fn adapt(&mut self, _g: &Gfx, desk: bool) {
         let Some(mon) = monitors().first().copied() else { return };
         let shift = if desk { DESK_SHIFT } else { 0.0 };
-        let moved = mon.rect != self.mon.rect || mon.dpi != self.mon.dpi;
+        let work = settings_work_area(mon);
+        let moved = mon.rect != self.mon.rect || mon.dpi != self.mon.dpi || work != self.settings_work;
         if moved {
+            let old_height = (canvas_height(self.settings_work, self.s) * self.s).ceil() as i32;
+            let old_scale = self.s;
             self.mon = mon;
+            self.settings_work = work;
             self.s = mon.dpi as f32 / 96.0;
-            let _ = g;
-            let _ = self.surf.resize((WIN.0 * self.s) as i32, (WIN.1 * self.s) as i32);
+            let height = (canvas_height(work, self.s) * self.s).ceil() as i32;
+            if height != old_height || self.s != old_scale {
+                let _ = self.surf.resize((WIN_W * self.s) as i32, height);
+            }
+            if self.view == View::Settings {
+                let k = self.view_scale(self.view);
+                self.w.jump(SETTINGS_W * k);
+                self.h.jump(SETTINGS_H * k);
+                self.rad.jump(28.0 * k);
+                self.press = None;
+                self.set_hover(None);
+            }
         }
         if moved || shift != self.shift {
             self.cancel_open();
@@ -514,7 +603,9 @@ impl Notch {
         if v != View::Shelf {
             self.close_search(st);
         }
-        let (w, mut h, r) = size(g, st, v);
+        let (w, h, r) = size(g, st, v);
+        let k = self.view_scale(v);
+        let (w, mut h, r) = (w * k, h * k, r * k);
         if self.search.is_some() && v == View::Shelf {
             h += SEARCH_TOP;
         }
@@ -556,6 +647,7 @@ impl Notch {
             edit.close();
             st.clear_search();
             self.search_query.clear();
+            self.search_cursor = None;
             self.search_failed = false;
             return true;
         }
@@ -596,56 +688,117 @@ impl Notch {
 
     pub fn search_key(&self, msg: &MSG) -> bool {
         let Some(edit) = self.search.as_ref().filter(|s| s.edit == msg.hwnd) else { return false };
-        if !self.search_focused() {
+        if !self.search_focused() || edit.ime_active() {
             return false;
         }
         unsafe {
-            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_MENU.0 as i32) >= 0;
-            match VIRTUAL_KEY(msg.wParam.0 as u16) {
-                VK_ESCAPE => {
-                    let _ = PostMessageW(Some(self.sensor), crate::WM_SEARCH_EDIT, WPARAM(1), LPARAM(edit.host.0 as isize));
-                    true
-                }
-                VK_A | VK_F if ctrl => {
-                    edit.select_all();
-                    true
-                }
-                VK_BACK if ctrl && GetKeyState(VK_SHIFT.0 as i32) >= 0 => {
-                    edit.delete_previous_word();
-                    // The pump skips TranslateMessage for handled keys, so this
-                    // chord cannot enqueue the native DEL / 0x7F WM_CHAR.
-                    true
-                }
-                _ => false,
+            let down = |key: VIRTUAL_KEY| GetKeyState(key.0 as i32) < 0;
+            if down(VK_MENU) || down(VK_LWIN) || down(VK_RWIN) {
+                return false; // Includes AltGr.
             }
+            let key = VIRTUAL_KEY(msg.wParam.0 as u16);
+            if down(VK_CONTROL) {
+                match key {
+                    VK_A | VK_F => edit.select_all(),
+                    VK_BACK if !down(VK_SHIFT) => edit.delete_previous_word(),
+                    _ => return false,
+                }
+                // Don't translate Ctrl+Backspace into a second native DEL.
+                return true;
+            }
+            if down(VK_SHIFT) {
+                return false;
+            }
+            let action = match key {
+                VK_ESCAPE => 3,
+                VK_UP => 4,
+                VK_DOWN => 5,
+                VK_RETURN => 6,
+                _ => return false, // The normal EDIT handles Left/Right and text.
+            };
+            // Holding Esc clears only once; holding Return never reopens a shot.
+            if matches!(action, 3 | 6) && msg.lParam.0 & (1 << 30) != 0 {
+                return true;
+            }
+            PostMessageW(Some(self.sensor), crate::WM_SEARCH_EDIT, WPARAM(action), LPARAM(edit.host.0 as isize)).is_ok()
         }
+    }
+
+    fn update_search_query(&mut self, app: &App, query: String) {
+        if self.search_query == query {
+            return;
+        }
+        self.search_query = query;
+        self.search_cursor = None;
+        self.sel.clear();
+        self.more = false;
+        self.scroll.jump(0.0);
+        if self.search_query.is_empty() {
+            app.store.clear_search();
+            self.search_failed = false;
+            self.refresh(&app.g, &app.store);
+        } else {
+            self.refresh_search(app);
+        }
+    }
+
+    fn close_search_to_shelf(&mut self, app: &App) {
+        self.close_search(&app.store);
+        self.sel.clear();
+        self.scroll.jump(0.0);
+        self.show(&app.g, &app.store, View::Shelf);
     }
 
     pub fn search_message(&mut self, app: &mut App, action: usize, host: HWND) {
         let Some(edit) = self.search.as_ref().filter(|s| s.host == host) else { return };
         match action {
-            0 => {
+            0 => self.update_search_query(app, edit.query()),
+            1 => self.close_search_to_shelf(app), // Explicit close of the native search window.
+            3..=6 if self.search_focused() && !edit.ime_active() => {
                 let query = edit.query();
-                if self.search_query != query {
-                    self.search_query = query;
-                    self.sel.clear();
-                    self.more = false;
-                    self.scroll.jump(0.0);
-                    self.refresh_search(app);
-                    // Empty queries also resize back to the normal shelf contents.
-                    if self.search_query.is_empty() {
-                        app.store.clear_search();
-                        self.refresh(&app.g, &app.store);
+                if action == 3 {
+                    if query.is_empty() {
+                        self.close_search_to_shelf(app);
+                    } else {
+                        edit.clear();
+                        self.update_search_query(app, String::new());
                     }
+                    return;
+                }
+                self.update_search_query(app, query);
+                if self.search_query.trim().is_empty() || self.search_failed {
+                    return;
+                }
+                let hits = app.store.shelf();
+                if action == 6 {
+                    // Never open a replacement occupying the old slot. Recheck
+                    // current order/scope, the stable ID, and the path at use.
+                    let path = self.search_cursor.filter(|id| search_index(&hits, *id).is_some())
+                        .and_then(|id| app.store.get(id)).map(|item| &item.path);
+                    if let Some(path) = path.filter(|p| p.is_file()) {
+                        crate::clip::open_file(path);
+                    } else {
+                        self.search_cursor = None;
+                        self.dirty = true;
+                    }
+                } else {
+                    self.search_cursor = step_search(&hits, self.search_cursor, action == 5);
+                    self.reveal_search_cursor(&hits);
+                    self.dirty = true;
                 }
             }
-            1 => {
-                self.close_search(&app.store);
-                self.sel.clear();
-                self.scroll.jump(0.0);
-                self.show(&app.g, &app.store, View::Shelf);
-            }
             _ => self.sync_auto_close(),
+        }
+    }
+
+    fn reveal_search_cursor(&mut self, hits: &[Vec<i64>]) {
+        let Some(i) = self.search_cursor.and_then(|id| search_index(hits, id)) else {
+            self.search_cursor = None;
+            return;
+        };
+        let target = search_scroll(i, self.scroll.to);
+        if target != self.scroll.to {
+            self.scroll.jump(target);
         }
     }
 
@@ -664,6 +817,9 @@ impl Notch {
         self.thumb_order.retain(|i| self.thumbs.contains_key(i));
         self.missing_thumbs.retain(|i| st.get(*i).is_some());
         self.lift.retain(|i, _| st.get(*i).is_some());
+        if self.search_cursor.is_some() {
+            self.reveal_search_cursor(&st.shelf());
+        }
         self.show(g, st, self.view);
     }
 
@@ -999,7 +1155,8 @@ impl Notch {
     }
 
     fn hit(&self, app: &App, x: f32, y: f32) -> Option<Hit> {
-        self.spots(app, self.view, Instant::now()).into_iter().find(|s| s.r.has(x, y)).map(|s| s.hit)
+        let k = self.view_scale(self.view);
+        self.spots(app, self.view, Instant::now()).into_iter().find(|s| s.r.has(x / k, y / k)).map(|s| s.hit)
     }
 
     fn drop_at(&self, st: &Store) -> Option<Drop> {
@@ -1081,7 +1238,7 @@ impl Notch {
             v => self
                 .tile_rects(&app.store, v, now)
                 .into_iter()
-                .filter(|(_, r)| r.y < WIN.1 && r.y + r.h > 0.0)
+                .filter(|(_, r)| r.y < SHELF_CANVAS_H && r.y + r.h > 0.0)
                 .map(|t| t.0)
                 .collect(),
         };
@@ -1121,21 +1278,23 @@ impl Notch {
             let me = unsafe { &*this };
             let base = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: 0.0, M32: 0.0 };
             c.transform(&base);
-            let island = R::new((WIN.0 - w) / 2.0, 0.0, w, h);
+            let island = R::new((WIN_W - w) / 2.0, 0.0, w, h);
             if h > 0.5 {
-                c.island(island, r, EAR);
+                let ear = island_ear(me.view_scale(view));
+                c.island(island, r, ear);
                 if let Some(ct) = cap_t.filter(|&ct| ct < 0.72) {
                     let p = ct / 0.72;
                     let pulse = (1.0 - p).powi(2);
-                    c.island_rim(island, r, EAR, 1.8, BLUE, 0.75 * pulse);
-                    c.island_rim(island, r, EAR, 0.9, INK, 0.45 * pulse);
+                    c.island_rim(island, r, ear, 1.8, BLUE, 0.75 * pulse);
+                    c.island_rim(island, r, ear, 0.9, INK, 0.45 * pulse);
                 }
             }
             c.clip(island, || {
-                let fade_bounds = R::new(-EAR, 0.0, WIN.0 + 2.0 * EAR, WIN.1);
+                let fade_bounds = R::new(-EAR, 0.0, WIN_W + 2.0 * EAR, SETTINGS_H);
                 let shifted = |v: View| {
                     let (tw, _, _) = size(&app.g, &app.store, v);
-                    Matrix3x2 { M31: (WIN.0 - tw) / 2.0 * s, ..base }
+                    let k = me.view_scale(v);
+                    Matrix3x2 { M11: s * k, M22: s * k, M31: (WIN_W - tw * k) / 2.0 * s, ..base }
                 };
                 if let (Some(p), true) = (prev, out < 1.0) {
                     let k = Curve::Standard.at(out);
@@ -1580,6 +1739,9 @@ impl Notch {
             c.image_round(b, r, 10.0, a);
         }
         c.stroke(r.grow(-0.5), 9.5, 1.0, INK, 0.10 * a);
+        if checks && self.search_cursor == Some(id) {
+            c.stroke(r.grow(-1.5), 8.5, 2.0, BLUE, a);
+        }
         if item.kind == Kind::Pdf {
             c.fill(r, 10.0, BLACK, 0.55 * a);
             c.text_w("PDF", r, 17.0, 600, INK, a, Align::Center);
@@ -1686,7 +1848,9 @@ impl Notch {
 
     /// True when the notch should consume this keyboard shortcut instead of passing it behind.
     pub fn wants_key(&self, app: &App, mods: u32, vk: u32) -> bool {
-        if !self.expanded() || self.search_focused() || mods & (MOD_ALT.0 | MOD_WIN.0) != 0 {
+        // While the native search edit exists, it owns search commands only
+        // when focused. Hovering over the shelf must not steal another app's keys.
+        if !self.expanded() || self.search.is_some() || mods & (MOD_ALT.0 | MOD_WIN.0) != 0 {
             return false;
         }
         let ctrl = mods & MOD_CONTROL.0 != 0;
@@ -2487,7 +2651,58 @@ pub fn message(n: &mut Notch, app: &mut App, msg: u32, w: WPARAM, l: LPARAM) -> 
 
 #[cfg(test)]
 mod dot_tests {
-    use super::{Age, age};
+    use super::{Age, RECT, SETTINGS_H, age, canvas_height, settings_fit};
+
+    #[test]
+    fn settings_panel_and_footer_fit_short_work_areas() {
+        for (dpi, work_h) in [(96, 1040), (144, 680), (192, 680), (192, 450)] {
+            let work = RECT { left: -1280, right: 0, top: 40, bottom: 40 + work_h };
+            let dpi = dpi as f32 / 96.0;
+            let scale = settings_fit(work, dpi);
+            let panel = SETTINGS_H * scale * dpi;
+            let footer_bottom = (SETTINGS_H - super::PAD) * scale * dpi;
+            assert!(panel <= work_h as f32 + 0.001);
+            assert!(footer_bottom < work_h as f32);
+            assert!(panel <= canvas_height(work, dpi) * dpi);
+            assert_eq!(scale == 1.0, dpi == 1.0);
+        }
+        assert_eq!(SETTINGS_H, 501.0);
+    }
+
+    #[test]
+    fn settings_outline_includes_scaled_ears_inside_narrow_work_area() {
+        use super::{EAR, SETTINGS_W, island_ear};
+        let work = RECT { left: -500, right: 0, top: 0, bottom: 1080 };
+        let dpi_scale = 2.0;
+        let k = settings_fit(work, dpi_scale);
+        let available = (work.right - work.left) as f32;
+        let panel = SETTINGS_W * k * dpi_scale;
+        let outline = panel + 2.0 * island_ear(k) * dpi_scale;
+        assert!(k < 1.0);
+        assert!((outline - available).abs() < 0.001);
+        assert!(panel + 2.0 * EAR * dpi_scale > available);
+        assert_eq!(island_ear(1.0), EAR);
+    }
+
+    #[test]
+    fn search_cursor_uses_current_result_order_and_scrolls_after_three_rows() {
+        use super::{search_index, search_scroll, step_search};
+        let mut hits: Vec<_> = (100..117).map(|id| vec![id]).collect();
+        assert_eq!(step_search(&hits, None, true), Some(100));
+        assert_eq!(step_search(&hits, None, false), Some(116));
+        assert_eq!(step_search(&hits, Some(100), false), Some(100));
+        assert_eq!(step_search(&hits, Some(116), true), Some(116));
+        assert_eq!(step_search(&hits, Some(111), true), Some(112));
+        assert_eq!(search_scroll(search_index(&hits, 112).unwrap(), 0.0), 94.0);
+        assert_eq!(search_scroll(search_index(&hits, 116).unwrap(), 0.0), 188.0);
+        assert_eq!(search_scroll(search_index(&hits, 100).unwrap(), 188.0), 0.0);
+        hits.reverse();
+        assert_eq!(step_search(&hits, Some(111), true), Some(110));
+        hits.retain(|hit| hit[0] != 111);
+        assert_eq!(search_index(&hits, 111), None); // Enter has no replacement.
+        assert_eq!(step_search(&hits, Some(111), true), Some(116));
+        assert_eq!(step_search(&[], Some(111), true), None);
+    }
 
     #[test]
     fn dots_fade_with_age() {

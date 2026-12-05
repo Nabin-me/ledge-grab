@@ -130,11 +130,21 @@ fn count(db: &Connection) -> rusqlite::Result<i64> {
     db.prepare_cached("SELECT count(*) FROM shelf_ocr")?.query_row([], |r| r.get(0))
 }
 
+// unicode61 keeps these diacritics *inside* a token and folds them itself.
+// Match SQLite's sqlite3Fts5UnicodeIsdiacritic mask, without changing the index
+// or pulling in a second Unicode normalization table.
+fn fts_diacritic(ch: char) -> bool {
+    let bit = (ch as u32).wrapping_sub(0x300);
+    bit < 50 && (0x0003_61f8_0802_9fdf_u64 >> bit) & 1 != 0
+}
+
 /// The input is plain words, never raw MATCH syntax. A prefix on each word
 /// lets a partially typed query find a hit without a second prefix index.
 fn match_query(query: &str) -> String {
     let mut out = String::new();
-    for word in query.split(|ch: char| !ch.is_alphanumeric()).filter(|s| !s.is_empty()).take(12) {
+    for word in query.split(|ch: char| !ch.is_alphanumeric() && !fts_diacritic(ch))
+        .map(|s| s.trim_start_matches(fts_diacritic)).filter(|s| !s.is_empty()).take(12)
+    {
         if !out.is_empty() {
             out.push(' ');
         }
@@ -199,6 +209,21 @@ mod tests {
         assert!(find(&db, "!*()", false).unwrap().is_empty());
         assert!(find(&db, "deadline OR absent", false).unwrap().is_empty());
         assert_eq!(match_query(&"a ".repeat(120)).split_whitespace().count(), 12);
+    }
+
+    #[test]
+    fn existing_unicode61_index_accepts_decomposed_queries() {
+        let mut db = fixture();
+        // Use the unchanged schema and ordinary OCR index writer.
+        assert!(put(&mut db, 11, &line("Noël Montréal")).unwrap());
+        assert!(put(&mut db, 12, &line("Noe\u{308}l Montre\u{301}al")).unwrap());
+        for query in ["Noël", "Noe\u{308}l", "NOE\u{308}L", "Noel", "Noe\u{308}", "Noe\u{308}l Montre\u{301}al"] {
+            assert_eq!(find(&db, query, false).unwrap(), [11], "{query}");
+            assert_eq!(find(&db, query, true).unwrap(), [12], "{query}");
+        }
+        assert!(find(&db, "\u{308}", false).unwrap().is_empty());
+        assert!(find(&db, "Noe\u{308}l absent", false).unwrap().is_empty());
+        assert_eq!(match_query("\u{308} noel + mont"), "\"noel\"* \"mont\"*");
     }
 
     #[test]

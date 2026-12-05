@@ -10,6 +10,7 @@
 //! prompt). Without the extension it falls back to one Screenshot portal image
 //! of the whole desktop cut up along the layout Mutter reports, and since only
 //! the shell knows where the pointer is, "this monitor" becomes the primary one.
+use super::{capture_lifecycle::{Scratch, read_and_remove}, portal};
 use crate::frame::Frame;
 use crate::geom::RECT;
 use gtk4::gio;
@@ -195,10 +196,15 @@ fn gdk_connectors() -> Vec<String> {
 
 fn shell(done: Done) {
     let conns = gdk_connectors();
+    if conns.is_empty() {
+        return portal_fallback(done);
+    }
     ext_call("Layout", (conns.clone(),).to_variant(), "(a(iiiid)i)", move |v| {
         let layout = v.and_then(|v| {
             let (rects, current): (Vec<(i32, i32, i32, i32, f64)>, i32) = v.get()?;
-            if rects.len() != conns.len() || rects.iter().any(|r| r.2 <= 0) {
+            if rects.len() != conns.len()
+                || rects.iter().any(|r| r.2 <= 0 || r.3 <= 0 || !r.4.is_finite() || r.4 <= 0.0)
+            {
                 return None;
             }
             let mons = conns.iter().zip(rects).map(|(c, (x, y, w, h, s))| (c.clone(), x, y, w, h, s)).collect();
@@ -216,10 +222,15 @@ fn shell(done: Done) {
 
 /// One ScreenshotArea per monitor, so each comes back at its own density.
 fn shoot_each(l: Layout, done: Done) {
+    let scratch = match Scratch::new(&glib::user_runtime_dir()) {
+        Ok(dir) => dir,
+        Err(e) => return done(Err(format!("Could not create a private capture directory: {e}"))),
+    };
     let out: Rc<RefCell<Vec<Option<Frame>>>> = Rc::new(RefCell::new(vec![None; l.mons.len()]));
     let l = Rc::new(l);
-    fn step(i: usize, l: Rc<Layout>, out: Rc<RefCell<Vec<Option<Frame>>>>, done: Done) {
+    fn step(i: usize, l: Rc<Layout>, out: Rc<RefCell<Vec<Option<Frame>>>>, scratch: Scratch, done: Done) {
         if i == l.mons.len() {
+            drop(scratch);
             let imgs = out.borrow_mut().drain(..).collect::<Option<Vec<_>>>();
             let Some(imgs) = imgs else { return done(Err("monitor screenshot failed".into())) };
             let mons = l
@@ -231,35 +242,41 @@ fn shoot_each(l: Layout, done: Done) {
             return done(Ok(Shot { mons, current: l.current.min(l.mons.len() - 1) }));
         }
         let (_, x, y, w, h, _) = l.mons[i].clone();
-        let path = tmp_png(i);
-        let p = path.to_string_lossy().to_string();
+        let path = scratch.png(i);
+        let Some(p) = path.to_str() else {
+            drop(scratch);
+            return done(Err("Capture directory path is not UTF-8".into()));
+        };
         ext_call("ScreenshotArea", (p, x, y, w, h).to_variant(), "(b)", move |v| {
             if v.and_then(|v| v.child_value(0).get::<bool>()) != Some(true) {
-                let _ = std::fs::remove_file(&path);
+                drop(scratch);
                 return done(Err("monitor screenshot refused".into()));
             }
             match load_path_and_remove(&path) {
                 Ok(f) => {
                     out.borrow_mut()[i] = Some(f);
-                    step(i + 1, l, out, done)
+                    step(i + 1, l, out, scratch, done)
                 }
-                Err(e) => done(Err(e)),
+                Err(e) => {
+                    drop(scratch);
+                    done(Err(e))
+                }
             }
         });
     }
-    step(0, l, out, done);
-}
-
-fn tmp_png(i: usize) -> std::path::PathBuf {
-    glib::user_runtime_dir().join(format!("ledge-grab-{}-{i}.png", std::process::id()))
+    step(0, l, out, scratch, done);
 }
 
 // ── Wayland without the extension ───────────────────────────────────────────
 
 fn portal_fallback(done: Done) {
     let layout = display_config();
-    portal(Box::new(move |r: Result<Frame, String>| {
-        let whole = match r {
+    let conn = match bus() {
+        Ok(conn) => conn,
+        Err(e) => return done(Err(e)),
+    };
+    portal::capture(&conn, Box::new(move |r| {
+        let whole = match r.and_then(|uri| load_and_remove(&uri)) {
             Ok(f) => f,
             Err(e) => return done(Err(e)),
         };
@@ -346,76 +363,13 @@ fn display_config() -> Option<(Vec<(String, i32, i32, i32, i32, f64)>, usize)> {
     Some((out, primary))
 }
 
-fn portal(done: Box<dyn FnOnce(Result<Frame, String>)>) {
-    let conn = match bus() {
-        Ok(c) => c,
-        Err(e) => return done(Err(e)),
-    };
-    let token = format!("ledgegrab{}", std::process::id() as u64 * 1000 + (glib::monotonic_time() as u64 % 1000));
-    let sender = conn.unique_name().map(|s| s.trim_start_matches(':').replace('.', "_")).unwrap_or_default();
-    let request = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
-    let done = Rc::new(RefCell::new(Some(done)));
-    let sub: Rc<RefCell<Option<gio::SignalSubscriptionId>>> = Default::default();
-    let (d2, s2, c2) = (done.clone(), sub.clone(), conn.clone());
-    // Subscribe before calling, so a fast reply can't be missed.
-    let id = conn.signal_subscribe(
-        Some("org.freedesktop.portal.Desktop"),
-        Some("org.freedesktop.portal.Request"),
-        Some("Response"),
-        Some(&request),
-        None,
-        gio::DBusSignalFlags::NONE,
-        move |_, _, _, _, _, params| {
-            if let Some(id) = s2.borrow_mut().take() {
-                c2.signal_unsubscribe(id);
-            }
-            let Some(done) = d2.borrow_mut().take() else { return };
-            let code = params.child_value(0).get::<u32>().unwrap_or(2);
-            if code != 0 {
-                return done(Err(if code == 1 { "Screenshot was declined".into() } else { "Screenshot portal failed".into() }));
-            }
-            let results = glib::VariantDict::new(Some(&params.child_value(1)));
-            let uri: Option<String> = results.lookup("uri").ok().flatten();
-            done(uri.ok_or_else(|| "portal gave no file".to_string()).and_then(|u| load_and_remove(&u)));
-        },
-    );
-    *sub.borrow_mut() = Some(id);
-    let opts = glib::VariantDict::new(None);
-    opts.insert("handle_token", &token);
-    opts.insert("interactive", &false);
-    let args = glib::Variant::tuple_from_iter([String::new().to_variant(), opts.end()]);
-    let (d3, s3, c3) = (done.clone(), sub.clone(), conn.clone());
-    conn.call(
-        Some("org.freedesktop.portal.Desktop"),
-        "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.Screenshot",
-        "Screenshot",
-        Some(&args),
-        Some(glib::VariantTy::new("(o)").expect("type")),
-        gio::DBusCallFlags::NONE,
-        30_000,
-        gio::Cancellable::NONE,
-        move |r| {
-            if let Err(e) = r {
-                if let Some(id) = s3.borrow_mut().take() {
-                    c3.signal_unsubscribe(id);
-                }
-                if let Some(done) = d3.borrow_mut().take() {
-                    done(Err(format!("Screenshot portal: {e}")));
-                }
-            }
-        },
-    );
-}
-
 fn load_and_remove(uri: &str) -> Result<Frame, String> {
     let path = gio::File::for_uri(uri).path().ok_or("portal file is not local")?;
     load_path_and_remove(&path)
 }
 
 fn load_path_and_remove(path: &std::path::Path) -> Result<Frame, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("read screenshot: {e}"))?;
     // The portal saved a copy in the user's Pictures; this capture is ours to file.
-    let _ = std::fs::remove_file(path);
+    let bytes = read_and_remove(path).map_err(|e| format!("read screenshot: {e}"))?;
     crate::store::decode_png(&bytes).ok_or_else(|| "screenshot is not a PNG".into())
 }

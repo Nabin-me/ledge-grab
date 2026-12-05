@@ -1,8 +1,10 @@
 //! Native, focusable search input. The rest of the ledge stays non-activating.
+use std::cell::Cell;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::{EM_GETSEL, EM_LIMITTEXT, EM_REPLACESEL, EM_SETCUEBANNER, EM_SETSEL};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Result, w};
 
@@ -14,6 +16,7 @@ pub(crate) struct SearchEdit {
     previous: HWND,
     font: HFONT,
     font_dpi: u32,
+    ime: Box<Cell<ImeState>>,
 }
 
 impl SearchEdit {
@@ -42,12 +45,19 @@ impl SearchEdit {
                     return Err(err);
                 }
             };
+            // Keep the stock EDIT's text input and candidate UI in charge.
+            // The cell is heap-stable until this subclass is removed in Drop.
+            let ime = Box::new(Cell::new(ImeState::default()));
+            if !SetWindowSubclass(edit, Some(search_edit_proc), 1, (&*ime as *const Cell<ImeState>) as usize).as_bool() {
+                let _ = DestroyWindow(host);
+                return Err(windows::core::Error::from(E_FAIL));
+            }
             let font = GetStockObject(DEFAULT_GUI_FONT);
             SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(0)));
             SendMessageW(edit, EM_LIMITTEXT, Some(WPARAM(256)), None);
             SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(if hidden { w!("Search hidden screenshots") } else { w!("Search screenshot text") }.as_ptr() as isize)));
             let _ = SetWindowDisplayAffinity(host, WDA_EXCLUDEFROMCAPTURE);
-            let mut this = Self { host, edit, previous, font: HFONT::default(), font_dpi: 0 };
+            let mut this = Self { host, edit, previous, font: HFONT::default(), font_dpi: 0, ime };
             this.sync_font(dpi);
             Ok(this)
         }
@@ -111,6 +121,18 @@ impl SearchEdit {
         }
     }
 
+    pub(crate) fn ime_active(&self) -> bool {
+        let state = self.ime.get();
+        state.composing || state.candidates != 0
+    }
+
+    pub(crate) fn clear(&self) {
+        self.select_all();
+        unsafe {
+            SendMessageW(self.edit, EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(w!("").as_ptr() as isize)));
+        }
+    }
+
     pub(crate) fn select_all(&self) {
         unsafe {
             SendMessageW(self.edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
@@ -149,6 +171,9 @@ impl SearchEdit {
 impl Drop for SearchEdit {
     fn drop(&mut self) {
         unsafe {
+            if IsWindow(Some(self.edit)).as_bool() {
+                let _ = RemoveWindowSubclass(self.edit, Some(search_edit_proc), 1);
+            }
             if IsWindow(Some(self.host)).as_bool() {
                 let _ = DestroyWindow(self.host);
             }
@@ -156,6 +181,44 @@ impl Drop for SearchEdit {
                 let _ = DeleteObject(self.font.into());
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ImeState {
+    composing: bool,
+    candidates: u32,
+}
+
+impl ImeState {
+    fn update(&mut self, msg: u32, wp: usize, lp: u32) {
+        // IMM notification values. No IME dependency or keyboard hook needed.
+        const IMN_CLOSECANDIDATE: usize = 4;
+        const IMN_OPENCANDIDATE: usize = 5;
+        const GCS_COMPSTR: u32 = 8;
+        match msg {
+            WM_IME_STARTCOMPOSITION => self.composing = true,
+            WM_IME_COMPOSITION if lp & GCS_COMPSTR != 0 => self.composing = true,
+            WM_IME_ENDCOMPOSITION => self.composing = false,
+            WM_IME_NOTIFY if wp == IMN_OPENCANDIDATE => self.candidates |= lp.max(1),
+            WM_IME_NOTIFY if wp == IMN_CLOSECANDIDATE => {
+                // Some IMEs omit the candidate-list mask when all lists close.
+                self.candidates = if lp == 0 { 0 } else { self.candidates & !lp };
+            }
+            WM_IME_SETCONTEXT if wp == 0 => *self = Self::default(),
+            WM_KILLFOCUS | WM_INPUTLANGCHANGE => *self = Self::default(),
+            _ => {}
+        }
+    }
+}
+
+unsafe extern "system" fn search_edit_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _: usize, data: usize) -> LRESULT {
+    unsafe {
+        let state = &*(data as *const Cell<ImeState>);
+        let mut next = state.get();
+        next.update(msg, wp.0, lp.0 as u32);
+        state.set(next);
+        DefSubclassProc(hwnd, msg, wp, lp)
     }
 }
 
@@ -237,6 +300,40 @@ unsafe extern "system" fn search_host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp:
 #[cfg(test)]
 mod tests {
     use super::{previous_word_range, search_font_height};
+
+    #[test]
+    fn composition_and_candidate_activity_are_independent() {
+        use super::{ImeState, WM_IME_STARTCOMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_KILLFOCUS};
+        let mut state = ImeState::default();
+        state.update(WM_IME_STARTCOMPOSITION, 0, 0);
+        state.update(WM_IME_NOTIFY, 5, 0b10);
+        state.update(WM_IME_ENDCOMPOSITION, 0, 0);
+        assert!(!state.composing);
+        assert_eq!(state.candidates, 0b10);
+        state.update(WM_IME_NOTIFY, 4, 0b10);
+        assert_eq!(state.candidates, 0);
+        state.update(WM_IME_STARTCOMPOSITION, 0, 0);
+        state.update(WM_KILLFOCUS, 0, 0);
+        assert!(!state.composing && state.candidates == 0);
+    }
+
+    #[test]
+    fn zero_candidate_close_mask_clears_every_list() {
+        use super::{ImeState, WM_IME_NOTIFY, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION};
+        let mut state = ImeState::default();
+        state.update(WM_IME_NOTIFY, 5, 0b110);
+        state.update(WM_IME_NOTIFY, 4, 0b100);
+        assert_eq!(state.candidates, 0b10);
+        state.update(WM_IME_NOTIFY, 4, 0);
+        assert_eq!(state.candidates, 0);
+
+        state.update(WM_IME_STARTCOMPOSITION, 0, 0);
+        state.update(WM_IME_NOTIFY, 5, 0b10);
+        state.update(WM_IME_SETCONTEXT, 1, 0);
+        assert!(state.composing && state.candidates == 0b10);
+        state.update(WM_IME_SETCONTEXT, 0, 0);
+        assert!(!state.composing && state.candidates == 0);
+    }
 
     #[test]
     fn segoe_height_tracks_monitor_scale() {
