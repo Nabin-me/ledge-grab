@@ -201,7 +201,11 @@ impl ImeState {
             WM_IME_COMPOSITION if lp & GCS_COMPSTR != 0 => self.composing = true,
             WM_IME_ENDCOMPOSITION => self.composing = false,
             WM_IME_NOTIFY if wp == IMN_OPENCANDIDATE => self.candidates |= lp.max(1),
-            WM_IME_NOTIFY if wp == IMN_CLOSECANDIDATE => self.candidates &= !lp.max(1),
+            WM_IME_NOTIFY if wp == IMN_CLOSECANDIDATE => {
+                // Some IMEs omit the candidate-list mask when all lists close.
+                self.candidates = if lp == 0 { 0 } else { self.candidates & !lp };
+            }
+            WM_IME_SETCONTEXT if wp == 0 => *self = Self::default(),
             WM_KILLFOCUS | WM_INPUTLANGCHANGE => *self = Self::default(),
             _ => {}
         }
@@ -310,6 +314,24 @@ mod tests {
         assert_eq!(state.candidates, 0);
         state.update(WM_IME_STARTCOMPOSITION, 0, 0);
         state.update(WM_KILLFOCUS, 0, 0);
+        assert!(!state.composing && state.candidates == 0);
+    }
+
+    #[test]
+    fn zero_candidate_close_mask_clears_every_list() {
+        use super::{ImeState, WM_IME_NOTIFY, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION};
+        let mut state = ImeState::default();
+        state.update(WM_IME_NOTIFY, 5, 0b110);
+        state.update(WM_IME_NOTIFY, 4, 0b100);
+        assert_eq!(state.candidates, 0b10);
+        state.update(WM_IME_NOTIFY, 4, 0);
+        assert_eq!(state.candidates, 0);
+
+        state.update(WM_IME_STARTCOMPOSITION, 0, 0);
+        state.update(WM_IME_NOTIFY, 5, 0b10);
+        state.update(WM_IME_SETCONTEXT, 1, 0);
+        assert!(state.composing && state.candidates == 0b10);
+        state.update(WM_IME_SETCONTEXT, 0, 0);
         assert!(!state.composing && state.candidates == 0);
     }
 

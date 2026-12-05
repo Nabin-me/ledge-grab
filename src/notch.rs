@@ -33,6 +33,10 @@ const SETTINGS_H: f32 = PAD * 2.0 + 13.0 * SETTINGS_ROW + 40.0;
 // A full search shelf is the tallest non-Settings view.
 const SHELF_CANVAS_H: f32 = PAD + ROWS as f32 * (TILE.1 + GAP) + BAR + SEARCH_TOP;
 
+fn island_ear(view_scale: f32) -> f32 {
+    EAR * view_scale
+}
+
 fn settings_fit(work: RECT, scale: f32) -> f32 {
     // Round the physical panel out, never past the integer work-area edge.
     let w = (work.right - work.left).max(1) as f32;
@@ -478,7 +482,8 @@ impl Notch {
             return center;
         }
         let work = self.settings_work;
-        let half = (((SETTINGS_W * 0.5 + EAR) * self.view_scale(self.view) * self.s).ceil() as i32)
+        let k = self.view_scale(self.view);
+        let half = (((SETTINGS_W * 0.5 * k + island_ear(k)) * self.s).ceil() as i32)
             .min((work.right - work.left).max(0) / 2);
         center.clamp(work.left + half, work.right.max(work.left) - half)
     }
@@ -1275,12 +1280,13 @@ impl Notch {
             c.transform(&base);
             let island = R::new((WIN_W - w) / 2.0, 0.0, w, h);
             if h > 0.5 {
-                c.island(island, r, EAR);
+                let ear = island_ear(me.view_scale(view));
+                c.island(island, r, ear);
                 if let Some(ct) = cap_t.filter(|&ct| ct < 0.72) {
                     let p = ct / 0.72;
                     let pulse = (1.0 - p).powi(2);
-                    c.island_rim(island, r, EAR, 1.8, BLUE, 0.75 * pulse);
-                    c.island_rim(island, r, EAR, 0.9, INK, 0.45 * pulse);
+                    c.island_rim(island, r, ear, 1.8, BLUE, 0.75 * pulse);
+                    c.island_rim(island, r, ear, 0.9, INK, 0.45 * pulse);
                 }
             }
             c.clip(island, || {
@@ -2661,6 +2667,21 @@ mod dot_tests {
             assert_eq!(scale == 1.0, dpi == 1.0);
         }
         assert_eq!(SETTINGS_H, 501.0);
+    }
+
+    #[test]
+    fn settings_outline_includes_scaled_ears_inside_narrow_work_area() {
+        use super::{EAR, SETTINGS_W, island_ear};
+        let work = RECT { left: -500, right: 0, top: 0, bottom: 1080 };
+        let dpi_scale = 2.0;
+        let k = settings_fit(work, dpi_scale);
+        let available = (work.right - work.left) as f32;
+        let panel = SETTINGS_W * k * dpi_scale;
+        let outline = panel + 2.0 * island_ear(k) * dpi_scale;
+        assert!(k < 1.0);
+        assert!((outline - available).abs() < 0.001);
+        assert!(panel + 2.0 * EAR * dpi_scale > available);
+        assert_eq!(island_ear(1.0), EAR);
     }
 
     #[test]
