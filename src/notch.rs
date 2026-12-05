@@ -215,6 +215,7 @@ pub struct Notch {
     queue_ui: Option<crate::QueueView>,
     search: Option<SearchEdit>,
     search_query: String,
+    search_cursor: Option<i64>,
     search_failed: bool,
 }
 
@@ -230,6 +231,28 @@ fn group_of(st: &Store, v: View, id: i64) -> Vec<i64> {
 }
 
 /// Cut to a width, with an ellipsis.
+fn search_index(hits: &[Vec<i64>], id: i64) -> Option<usize> {
+    hits.iter().position(|hit| hit.first() == Some(&id))
+}
+
+fn step_search(hits: &[Vec<i64>], active: Option<i64>, down: bool) -> Option<i64> {
+    let last = hits.len().checked_sub(1)?;
+    let i = active.and_then(|id| search_index(hits, id));
+    let next = match (i, down) {
+        (Some(i), true) => (i + 1).min(last),
+        (Some(i), false) => i.saturating_sub(1),
+        (None, true) => 0,
+        (None, false) => last,
+    };
+    hits[next].first().copied()
+}
+
+fn search_scroll(index: usize, scroll: f32) -> f32 {
+    let row = index / COLS;
+    let stride = TILE.1 + GAP;
+    scroll.clamp(row.saturating_sub(ROWS - 1) as f32 * stride, row as f32 * stride)
+}
+
 fn fitted(g: &Gfx, s: &str, size: f32, w: f32) -> String {
     if g.measure(s, size, 500) <= w {
         return s.into();
@@ -426,6 +449,7 @@ impl Notch {
                 queue_ui: None,
                 search: None,
                 search_query: String::new(),
+                search_cursor: None,
                 search_failed: false,
             })
         }
@@ -618,6 +642,7 @@ impl Notch {
             edit.close();
             st.clear_search();
             self.search_query.clear();
+            self.search_cursor = None;
             self.search_failed = false;
             return true;
         }
@@ -658,56 +683,117 @@ impl Notch {
 
     pub fn search_key(&self, msg: &MSG) -> bool {
         let Some(edit) = self.search.as_ref().filter(|s| s.edit == msg.hwnd) else { return false };
-        if !self.search_focused() {
+        if !self.search_focused() || edit.ime_active() {
             return false;
         }
         unsafe {
-            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_MENU.0 as i32) >= 0;
-            match VIRTUAL_KEY(msg.wParam.0 as u16) {
-                VK_ESCAPE => {
-                    let _ = PostMessageW(Some(self.sensor), crate::WM_SEARCH_EDIT, WPARAM(1), LPARAM(edit.host.0 as isize));
-                    true
-                }
-                VK_A | VK_F if ctrl => {
-                    edit.select_all();
-                    true
-                }
-                VK_BACK if ctrl && GetKeyState(VK_SHIFT.0 as i32) >= 0 => {
-                    edit.delete_previous_word();
-                    // The pump skips TranslateMessage for handled keys, so this
-                    // chord cannot enqueue the native DEL / 0x7F WM_CHAR.
-                    true
-                }
-                _ => false,
+            let down = |key: VIRTUAL_KEY| GetKeyState(key.0 as i32) < 0;
+            if down(VK_MENU) || down(VK_LWIN) || down(VK_RWIN) {
+                return false; // Includes AltGr.
             }
+            let key = VIRTUAL_KEY(msg.wParam.0 as u16);
+            if down(VK_CONTROL) {
+                match key {
+                    VK_A | VK_F => edit.select_all(),
+                    VK_BACK if !down(VK_SHIFT) => edit.delete_previous_word(),
+                    _ => return false,
+                }
+                // Don't translate Ctrl+Backspace into a second native DEL.
+                return true;
+            }
+            if down(VK_SHIFT) {
+                return false;
+            }
+            let action = match key {
+                VK_ESCAPE => 3,
+                VK_UP => 4,
+                VK_DOWN => 5,
+                VK_RETURN => 6,
+                _ => return false, // The normal EDIT handles Left/Right and text.
+            };
+            // Holding Esc clears only once; holding Return never reopens a shot.
+            if matches!(action, 3 | 6) && msg.lParam.0 & (1 << 30) != 0 {
+                return true;
+            }
+            PostMessageW(Some(self.sensor), crate::WM_SEARCH_EDIT, WPARAM(action), LPARAM(edit.host.0 as isize)).is_ok()
         }
+    }
+
+    fn update_search_query(&mut self, app: &App, query: String) {
+        if self.search_query == query {
+            return;
+        }
+        self.search_query = query;
+        self.search_cursor = None;
+        self.sel.clear();
+        self.more = false;
+        self.scroll.jump(0.0);
+        if self.search_query.is_empty() {
+            app.store.clear_search();
+            self.search_failed = false;
+            self.refresh(&app.g, &app.store);
+        } else {
+            self.refresh_search(app);
+        }
+    }
+
+    fn close_search_to_shelf(&mut self, app: &App) {
+        self.close_search(&app.store);
+        self.sel.clear();
+        self.scroll.jump(0.0);
+        self.show(&app.g, &app.store, View::Shelf);
     }
 
     pub fn search_message(&mut self, app: &mut App, action: usize, host: HWND) {
         let Some(edit) = self.search.as_ref().filter(|s| s.host == host) else { return };
         match action {
-            0 => {
+            0 => self.update_search_query(app, edit.query()),
+            1 => self.close_search_to_shelf(app), // Explicit close of the native search window.
+            3..=6 if self.search_focused() && !edit.ime_active() => {
                 let query = edit.query();
-                if self.search_query != query {
-                    self.search_query = query;
-                    self.sel.clear();
-                    self.more = false;
-                    self.scroll.jump(0.0);
-                    self.refresh_search(app);
-                    // Empty queries also resize back to the normal shelf contents.
-                    if self.search_query.is_empty() {
-                        app.store.clear_search();
-                        self.refresh(&app.g, &app.store);
+                if action == 3 {
+                    if query.is_empty() {
+                        self.close_search_to_shelf(app);
+                    } else {
+                        edit.clear();
+                        self.update_search_query(app, String::new());
                     }
+                    return;
+                }
+                self.update_search_query(app, query);
+                if self.search_query.trim().is_empty() || self.search_failed {
+                    return;
+                }
+                let hits = app.store.shelf();
+                if action == 6 {
+                    // Never open a replacement occupying the old slot. Recheck
+                    // current order/scope, the stable ID, and the path at use.
+                    let path = self.search_cursor.filter(|id| search_index(&hits, *id).is_some())
+                        .and_then(|id| app.store.get(id)).map(|item| &item.path);
+                    if let Some(path) = path.filter(|p| p.is_file()) {
+                        crate::clip::open_file(path);
+                    } else {
+                        self.search_cursor = None;
+                        self.dirty = true;
+                    }
+                } else {
+                    self.search_cursor = step_search(&hits, self.search_cursor, action == 5);
+                    self.reveal_search_cursor(&hits);
+                    self.dirty = true;
                 }
             }
-            1 => {
-                self.close_search(&app.store);
-                self.sel.clear();
-                self.scroll.jump(0.0);
-                self.show(&app.g, &app.store, View::Shelf);
-            }
             _ => self.sync_auto_close(),
+        }
+    }
+
+    fn reveal_search_cursor(&mut self, hits: &[Vec<i64>]) {
+        let Some(i) = self.search_cursor.and_then(|id| search_index(hits, id)) else {
+            self.search_cursor = None;
+            return;
+        };
+        let target = search_scroll(i, self.scroll.to);
+        if target != self.scroll.to {
+            self.scroll.jump(target);
         }
     }
 
@@ -726,6 +812,9 @@ impl Notch {
         self.thumb_order.retain(|i| self.thumbs.contains_key(i));
         self.missing_thumbs.retain(|i| st.get(*i).is_some());
         self.lift.retain(|i, _| st.get(*i).is_some());
+        if self.search_cursor.is_some() {
+            self.reveal_search_cursor(&st.shelf());
+        }
         self.show(g, st, self.view);
     }
 
@@ -1644,6 +1733,9 @@ impl Notch {
             c.image_round(b, r, 10.0, a);
         }
         c.stroke(r.grow(-0.5), 9.5, 1.0, INK, 0.10 * a);
+        if checks && self.search_cursor == Some(id) {
+            c.stroke(r.grow(-1.5), 8.5, 2.0, BLUE, a);
+        }
         if item.kind == Kind::Pdf {
             c.fill(r, 10.0, BLACK, 0.55 * a);
             c.text_w("PDF", r, 17.0, 600, INK, a, Align::Center);
@@ -1750,7 +1842,9 @@ impl Notch {
 
     /// True when the notch should consume this keyboard shortcut instead of passing it behind.
     pub fn wants_key(&self, app: &App, mods: u32, vk: u32) -> bool {
-        if !self.expanded() || self.search_focused() || mods & (MOD_ALT.0 | MOD_WIN.0) != 0 {
+        // While the native search edit exists, it owns search commands only
+        // when focused. Hovering over the shelf must not steal another app's keys.
+        if !self.expanded() || self.search.is_some() || mods & (MOD_ALT.0 | MOD_WIN.0) != 0 {
             return false;
         }
         let ctrl = mods & MOD_CONTROL.0 != 0;
@@ -2567,6 +2661,26 @@ mod dot_tests {
             assert_eq!(scale == 1.0, dpi == 1.0);
         }
         assert_eq!(SETTINGS_H, 501.0);
+    }
+
+    #[test]
+    fn search_cursor_uses_current_result_order_and_scrolls_after_three_rows() {
+        use super::{search_index, search_scroll, step_search};
+        let mut hits: Vec<_> = (100..117).map(|id| vec![id]).collect();
+        assert_eq!(step_search(&hits, None, true), Some(100));
+        assert_eq!(step_search(&hits, None, false), Some(116));
+        assert_eq!(step_search(&hits, Some(100), false), Some(100));
+        assert_eq!(step_search(&hits, Some(116), true), Some(116));
+        assert_eq!(step_search(&hits, Some(111), true), Some(112));
+        assert_eq!(search_scroll(search_index(&hits, 112).unwrap(), 0.0), 94.0);
+        assert_eq!(search_scroll(search_index(&hits, 116).unwrap(), 0.0), 188.0);
+        assert_eq!(search_scroll(search_index(&hits, 100).unwrap(), 188.0), 0.0);
+        hits.reverse();
+        assert_eq!(step_search(&hits, Some(111), true), Some(110));
+        hits.retain(|hit| hit[0] != 111);
+        assert_eq!(search_index(&hits, 111), None); // Enter has no replacement.
+        assert_eq!(step_search(&hits, Some(111), true), Some(116));
+        assert_eq!(step_search(&[], Some(111), true), None);
     }
 
     #[test]
