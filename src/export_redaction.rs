@@ -1,5 +1,6 @@
 //! Opt-in local export of flattened, OCR-masked copies. Never writes shelf
 //! images or OCR text. A successful scan is not proof a shot is safe to share.
+use crate::evidence_bundle::{self as evidence, MANIFEST, Manifest};
 use crate::frame::Frame;
 use crate::ocr::Word;
 use crate::redaction_presets::Presets;
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::store::EXPORT_PNG_BYTES;
-const MAX_SHOTS: usize = 99;
+pub(crate) const MAX_SHOTS: usize = 99;
 const MAX_WORDS: usize = 100_000;
 const OPAQUE_BLACK: [u8; 4] = [0, 0, 0, 255];
 
@@ -226,9 +227,10 @@ pub fn scan_png(path: &Path, presets: &Presets, cancelled: &mut dyn FnMut() -> b
 struct StagedDir {
     path: Option<PathBuf>,
     created: [bool; MAX_SHOTS],
+    manifest: bool,
 }
 
-fn numbered_file(index: usize) -> [u8; 15] {
+pub(crate) fn numbered_file(index: usize) -> [u8; 15] {
     let mut name = *b"00-redacted.png";
     name[0] += (index / 10) as u8;
     name[1] += (index % 10) as u8;
@@ -251,7 +253,7 @@ impl StagedDir {
                 builder
             };
             match builder.create(&path) {
-                Ok(()) => return Ok(Self { path: Some(path), created: [false; MAX_SHOTS] }),
+                Ok(()) => return Ok(Self { path: Some(path), created: [false; MAX_SHOTS], manifest: false }),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(err) => return Err(err),
             }
@@ -281,6 +283,9 @@ impl Drop for StagedDir {
                 if let Ok(name) = std::str::from_utf8(&name) {
                     let _ = fs::remove_file(path.join(name));
                 }
+            }
+            if self.manifest {
+                let _ = fs::remove_file(path.join(MANIFEST));
             }
             // Only touch our tracked files. Never recursively remove data.
             let _ = fs::remove_dir(path);
@@ -317,9 +322,10 @@ fn rename_new_directory(_: &Path, _: &Path) -> bool { false }
 
 #[cold]
 #[inline(never)]
-fn batch(
+pub(crate) fn batch_with_manifest(
     input: &[PathBuf],
     output: &Path,
+    with_manifest: bool,
     mut scan_shot: impl FnMut(&Path) -> ShotExport,
     mut report: impl FnMut(usize, ShotStatus),
 ) -> Result<(), &'static str> {
@@ -328,7 +334,12 @@ fn batch(
     }
     let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let name = output.file_name().ok_or("Choose a new output directory.")?;
-    let parent = std::path::absolute(parent).map_err(|_| "Choose an existing output parent directory.")?;
+    let parent = if with_manifest {
+        evidence::absolute(parent)?
+    } else {
+        std::path::absolute(parent).map_err(|_| "Choose an existing output parent directory.")?
+    };
+    let _parent_handles = if with_manifest { Some(evidence::checked_dir(&parent)?) } else { None };
     if !parent.is_dir() {
         return Err("Choose an existing output parent directory.");
     }
@@ -339,14 +350,17 @@ fn batch(
     }
     let mut staging = StagedDir::new(&parent).map_err(|_| "Could not stage export in the output parent directory.")?;
     let mut failed = false;
+    let mut manifest = with_manifest.then(Manifest::default);
     for (index, path) in input.iter().enumerate() {
         let shot = scan_shot(path);
-        report(index + 1, shot.status());
+        let status = shot.status();
+        report(index + 1, status);
         let Some(frame) = shot.into_frame() else {
             failed = true;
             continue;
         };
         let bytes = encode_png(&frame).map_err(|_| "Could not encode the export. No output was published.")?;
+        if let Some(m) = &mut manifest { m.record(&bytes, status)?; }
         let bytes_name = numbered_file(index + 1);
         let name = std::str::from_utf8(&bytes_name).map_err(|_| "Could not stage the export.")?;
         let mut file = File::options().write(true).create_new(true).open(staging.path().join(name))
@@ -357,16 +371,52 @@ fn batch(
     if failed {
         return Err("No export was published because at least one shot couldn't be scanned.");
     }
+    if let Some(manifest) = manifest {
+        let path = staging.path().join(MANIFEST);
+        let mut file = File::options().write(true).create_new(true).open(&path)
+            .map_err(|_| "Could not stage evidence manifest.")?;
+        staging.manifest = true;
+        file.write_all(manifest.encode()?.as_bytes()).and_then(|()| file.sync_all())
+            .map_err(|_| "Could not write evidence manifest.")?;
+        drop(file);
+        // Use the same closed-set verifier that recipients can run before we publish.
+        evidence::verify(staging.path())?;
+    }
     if staging.publish(&output) { Ok(()) }
     else { Err("Could not publish atomically to a new directory. No output was published.") }
+}
+
+#[cfg(test)]
+fn batch(
+    input: &[PathBuf],
+    output: &Path,
+    scan: impl FnMut(&Path) -> ShotExport,
+    report: impl FnMut(usize, ShotStatus),
+) -> Result<(), &'static str> {
+    batch_with_manifest(input, output, false, scan, report)
+}
+
+#[cfg(windows)]
+fn scan_evidence(path: &Path, presets: &Presets) -> ShotExport {
+    let frame = path.extension().and_then(|x| x.to_str()).filter(|x| x.eq_ignore_ascii_case("png"))
+        .and_then(|_| evidence::read_input(path, EXPORT_PNG_BYTES, false).ok())
+        .and_then(|bytes| decode_png(&bytes).ok());
+    match frame {
+        Some(frame) => scan_owned(frame, presets, &mut || false, native_words),
+        None => ShotExport::CouldNotScan(ScanFailure::InvalidImage),
+    }
 }
 
 /// Explicit standalone command; no source filenames, paths, or OCR words in the report.
 #[cfg(windows)]
 #[cold]
 #[inline(never)]
-pub fn cli(args: impl IntoIterator<Item = OsString>) -> Result<(), &'static str> {
-    const USAGE: &str = "Usage: --redact-pngs --out NEW_DIR [--presets PATH] INPUT.png ...";
+pub fn cli(args: impl IntoIterator<Item = OsString>, with_manifest: bool) -> Result<(), &'static str> {
+    let usage = if with_manifest {
+        "Usage: --export-evidence --out NEW_DIR [--presets PATH] INPUT.png ..."
+    } else {
+        "Usage: --redact-pngs --out NEW_DIR [--presets PATH] INPUT.png ..."
+    };
     let mut input = Vec::new();
     let mut output = None;
     let mut config = None;
@@ -376,25 +426,31 @@ pub fn cli(args: impl IntoIterator<Item = OsString>) -> Result<(), &'static str>
         if options && arg == "--" {
             options = false;
         } else if options && (arg == "--out" || arg == "--presets") {
-            let value = args.next().filter(|v| !v.is_empty()).ok_or(USAGE)?;
+            let value = args.next().filter(|v| !v.is_empty()).ok_or(usage)?;
             let option = if arg == "--out" { &mut output } else { &mut config };
             if option.replace(PathBuf::from(value)).is_some() {
-                return Err(USAGE);
+                return Err(usage);
             }
         } else if options && arg.to_str().is_some_and(|s| s.starts_with('-')) {
-            return Err(USAGE);
+            return Err(usage);
         } else {
             input.push(PathBuf::from(arg));
         }
     }
-    let output = output.ok_or(USAGE)?;
-    let config = match config {
-        Some(path) if path.is_file() => path,
-        Some(_) => return Err("Preset file could not be read."),
-        None => crate::store::app_data().join(crate::preset_config::FILE_NAME),
-    };
-    let (presets, _) = crate::preset_config::load(&config).map_err(|_| "Preset file could not be loaded; check the line format.")?;
-    batch(&input, &output, |path| scan_png(path, &presets, &mut || false), |index, status| {
+    let output = output.ok_or(usage)?;
+    use crate::preset_config;
+    let implicit = config.is_none();
+    let config = config.unwrap_or_else(|| crate::store::app_data().join(preset_config::FILE_NAME));
+    let (presets, _) = if with_manifest {
+        let bytes = evidence::read_input(&config, crate::redaction_presets::MAX_BYTES, implicit)?;
+        preset_config::parse_loaded(&bytes)
+    } else {
+        if !implicit && !config.is_file() { return Err("Preset file could not be read."); }
+        preset_config::load(&config)
+    }.map_err(|_| "Preset file could not be loaded; check the line format.")?;
+    batch_with_manifest(&input, &output, with_manifest, |path| {
+        if with_manifest { scan_evidence(path, &presets) } else { scan_png(path, &presets, &mut || false) }
+    }, |index, status| {
         if let ShotStatus::NeedsReview { mask_count } = status {
             crate::win::cli_line(&format!("Shot {index:02}: {} ({mask_count} masks)\n", status.label()), false);
         } else {

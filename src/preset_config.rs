@@ -15,8 +15,12 @@ pub fn load(path: &Path) -> Result<(Presets, String), String> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(_) => return Err("Could not read redaction rules (UTF-8 file up to 32 KiB)".into()),
     };
+    parse_loaded(&bytes)
+}
+
+pub(crate) fn parse_loaded(bytes: &[u8]) -> Result<(Presets, String), String> {
     // Both the parser and fingerprint use lines(), which treats CRLF as LF.
-    let text = std::str::from_utf8(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
+    let text = std::str::from_utf8(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes))
         .map_err(|_| "Redaction rules must be UTF-8")?;
     let presets = Presets::parse(text).map_err(|e| e.to_string())?;
     // Change the version whenever built-in matching would suppress more old tokens.
@@ -26,7 +30,7 @@ pub fn load(path: &Path) -> Result<(Presets, String), String> {
         canonical.extend_from_slice(line.as_bytes());
         canonical.push(b'\n');
     }
-    Ok((presets, policy_sha(&canonical)?))
+    Ok((presets, sha256_hex(&canonical)?))
 }
 
 /// Read exactly the observed file length, refusing both truncation and growth.
@@ -50,7 +54,7 @@ pub(crate) fn read_limited(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn policy_sha(input: &[u8]) -> Result<String, &'static str> {
+pub(crate) fn sha256_hex(input: &[u8]) -> Result<String, &'static str> {
     let digest = sha256(input)?;
     let mut hex = [0u8; 64];
     let digits = b"0123456789abcdef";
@@ -78,12 +82,12 @@ fn sha256(input: &[u8]) -> Result<[u8; 32], &'static str> {
             input: *const u8, input_len: u32, output: *mut u8, output_len: u32,
         ) -> i32;
     }
-    let size = u32::try_from(input.len()).map_err(|_| "Could not hash redaction rules")?;
+    let size = u32::try_from(input.len()).map_err(|_| "Could not compute SHA-256")?;
     let mut out = [0; 32];
     let status = unsafe {
         BCryptHash(SHA256, std::ptr::null(), 0, input.as_ptr(), size, out.as_mut_ptr(), 32)
     };
-    if status < 0 { Err("Could not hash redaction rules") } else { Ok(out) }
+    if status < 0 { Err("Could not compute SHA-256") } else { Ok(out) }
 }
 
 #[cfg(windows)]
@@ -102,7 +106,7 @@ mod tests {
 
     #[test]
     fn policy_sha_matches_the_known_sha256_vector() {
-        assert_eq!(policy_sha(b"abc").unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(sha256_hex(b"abc").unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 
     #[test]

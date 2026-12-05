@@ -32,3 +32,35 @@ movement maps to `ScrollUncertain`, even after a good stitched prefix.
 Neither maps to complete. The current shelf doesn't store a scroll page
 manifest; the running capture exposes coverage from its stop reason. A later
 encoder can pass that coverage along with each derived page.
+
+## Windows CLI evidence bundles
+
+Use an updater-disabled build and local disk paths. In PowerShell, `Start-Process
+-Wait -PassThru` can capture the GUI-subsystem EXE's exit code. From cmd:
+
+```bat
+start "" /wait ledge-grab.exe --export-evidence --out "C:\review\take-1" "C:\shots\first.png" "C:\shots\second.png"
+start "" /wait ledge-grab.exe --verify-evidence "C:\review\take-1"
+```
+
+Pass 1–99 PNGs in the desired page order. You can pass `--presets PATH` to
+override the local rules or `--` before input paths. The destination must be
+new; no files are added to the shelf or copied to the clipboard. Nothing is
+published if any input cannot be scanned or the destination already exists.
+The existing `--redact-pngs` command remains unchanged.
+
+The folder contains `manifest.json` and numbered, flattened review PNGs only.
+Manifest v1 is a closed canonical JSON shape: one ordered record per page,
+with output byte count, lowercase SHA-256, `scanned` or `needs_review`, and
+`unknown` coverage for standalone PNGs. Filenames, source paths, capture
+metadata and OCR text from originals are not copied into the manifest or
+embedded in the exported PNGs. Do not reformat or edit the manifest.
+
+Verification is read-only and fails on a malformed manifest (including
+duplicate keys), missing or extra entries, size/hash mismatch, or symbolic
+links, directory junctions and other reparse points in accepted paths.
+An unchanged manifest verifies consistency, not authorship, completeness of a
+scroll capture, or whether OCR found every secret. Review every exported page
+before sharing. Windows smoke test: verify a fresh bundle, change one PNG byte,
+add an extra file, point the verifier at a junction to the intact bundle, and
+try exporting to an existing destination. The last four operations must fail.

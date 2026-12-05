@@ -6,6 +6,8 @@
 //! `crate::capture`, `crate::App` and friends resolve to the current platform.
 mod anim;
 pub mod evidence_pack;
+#[cfg(any(windows, test))]
+mod evidence_bundle;
 mod frame;
 mod geom;
 mod ocr;
@@ -71,11 +73,22 @@ fn main() {
     #[cfg(windows)]
     {
         let mut args = std::env::args_os().skip(1);
-        if args.next().is_some_and(|a| a == "--redact-pngs") {
-            // The executable normally uses the Windows GUI subsystem. Attach to
-            // the invoking terminal for CLI status, without creating a window.
+        let mode = args.next();
+        let mode = mode.as_deref().and_then(std::ffi::OsStr::to_str);
+        if matches!(mode, Some("--redact-pngs" | "--export-evidence" | "--verify-evidence")) {
+            // GUI-subsystem executable: report in the caller's terminal, no window.
             win::attach_parent_console();
-            if let Err(err) = export_redaction::cli(args) {
+            let result = if mode == Some("--verify-evidence") {
+                match (args.next(), args.next()) {
+                    (Some(dir), None) => evidence_bundle::verify(std::path::Path::new(&dir)).map(|pages| {
+                        win::cli_line(&format!("Verified {pages} page(s) against the manifest. This is not a redaction safety guarantee.\n"), false);
+                    }),
+                    _ => Err("Usage: --verify-evidence BUNDLE_DIR"),
+                }
+            } else {
+                export_redaction::cli(args, mode == Some("--export-evidence"))
+            };
+            if let Err(err) = result {
                 win::cli_line(err, true);
                 win::cli_line("\n", true);
                 std::process::exit(1);
